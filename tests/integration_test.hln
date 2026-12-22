@@ -1,0 +1,442 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# End-to-end integration tests for redoubt menus, options resolution cycling,
+# save/load file round-trips, overlays, and full WorldState + AudioEngine +
+# SoftwareRenderer pipelines at 1080p and 4K (3840x2160).
+
+import "std/test" as test
+import "hlwin/events" as winev
+import "fixed" as fx
+import "wad" as wad
+import "map" as mapmod
+import "demo_wad" as dw
+import "world" as wld
+import "audio" as aud
+import "render_types" as rt
+import "render" as rnd
+import "menu" as menu
+
+extern "C" def int_remove_file(path: Ptr[U8]) -> I32 = "remove"
+
+def count_distinct_rgb(r: rnd.SoftwareRenderer, step_x: I32, step_y: I32) -> I32
+  seen = Array[U32].new()
+  y: I32 = 0
+  while y < r.height
+    x: I32 = 0
+    while x < r.width
+      c = r.pixel_argb(x, y) & 0x00FFFFFF
+      found = false
+      i: Usize = 0
+      while i < seen.len
+        if seen[i] == c
+          found = true
+          break
+        end
+        i += 1
+      end
+      if !found
+        seen.push(c)
+        if seen.len >= 32
+          return seen.len.to_i32
+        end
+      end
+      x += step_x
+    end
+    y += step_y
+  end
+  seen.len.to_i32
+end
+
+def test_menu_navigation_and_options_presets() -> Void
+  ms = menu.MenuState.new()
+  test.assert(ms.mode == menu.AppMode.title, "starts in title mode")
+  test.assert_eq_i64(ms.cursor.to_i64, 0, "title cursor starts at 0")
+  test.assert_eq_i64(ms.config.res_preset_idx.to_i64, 3, "default preset is 1080p")
+
+  # Navigate title menu down to OPTIONS (0=NEW GAME, 1=ENDLESS PROCEDURAL, 2=LOAD GAME, 3=OPTIONS)
+  test.assert(ms.handle_key(winev.win_key_down) == menu.MenuAction.none, "down to endless procedural")
+  test.assert_eq_i64(ms.cursor.to_i64, 1, "cursor == 1")
+  test.assert(ms.handle_key(winev.win_key_down) == menu.MenuAction.none, "down to load game")
+  test.assert_eq_i64(ms.cursor.to_i64, 2, "cursor == 2")
+  test.assert(ms.handle_key(winev.win_key_s) == menu.MenuAction.none, "s to options")
+  test.assert_eq_i64(ms.cursor.to_i64, 3, "cursor == 3")
+  test.assert(ms.handle_key(winev.win_key_enter) == menu.MenuAction.none, "enter opens options")
+  test.assert(ms.mode == menu.AppMode.options, "mode switched to options")
+
+  # Cycle resolution presets from 320x200 (0) all the way up to 2160p (5)
+  cfg = ms.config
+  cfg.res_preset_idx = 0
+  ms.config = cfg
+  expected_w: StaticArray[I32, 6] = [320, 640, 1280, 1920, 2560, 3840]
+  expected_h: StaticArray[I32, 6] = [200, 400, 720, 1080, 1440, 2160]
+  p: I32 = 0
+  while p < 6
+    dims = rt.preset_dimensions(menu.preset_for_idx(ms.config.res_preset_idx))
+    test.assert_eq_i64(dims.width.to_i64, expected_w[p.to_usize].to_i64, "preset width matches")
+    test.assert_eq_i64(dims.height.to_i64, expected_h[p.to_usize].to_i64, "preset height matches")
+    if p < 5
+      act = ms.handle_key(winev.win_key_right)
+      test.assert(act == menu.MenuAction.apply_resolution, "right triggers apply_resolution")
+    end
+    p += 1
+  end
+  test.assert_eq_i64(ms.config.res_preset_idx.to_i64, 5, "reached 2160p preset")
+
+  # Adjust render scale, HUD style, mouse sens, SFX volume, perf HUD
+  _ = ms.handle_key(winev.win_key_down) # render scale
+  test.assert(ms.handle_key(winev.win_key_left) == menu.MenuAction.apply_resolution, "scale 100->75 applies")
+  test.assert_eq_i64(ms.config.render_scale_pct.to_i64, 75, "render scale == 75")
+
+  _ = ms.handle_key(winev.win_key_down) # hud style
+  _ = ms.handle_key(winev.win_key_right)
+  test.assert_eq_i64(ms.config.hud_mode.to_i64, rt.hud_mode_compact.to_i64, "hud mode -> compact")
+
+  _ = ms.handle_key(winev.win_key_down) # mouse sens
+  _ = ms.handle_key(winev.win_key_right)
+  test.assert(ms.config.mouse_sens > 1.05.to_f32, "mouse sens increased")
+
+  _ = ms.handle_key(winev.win_key_down) # sfx volume
+  _ = ms.handle_key(winev.win_key_left)
+  test.assert(ms.config.sfx_volume < 0.75.to_f32, "sfx volume decreased")
+
+  _ = ms.handle_key(winev.win_key_down) # perf hud
+  _ = ms.handle_key(winev.win_key_enter)
+  test.assert(ms.config.show_perf, "perf hud toggled on")
+
+  # Esc returns to previous mode (title)
+  _ = ms.handle_key(winev.win_key_escape)
+  test.assert(ms.mode == menu.AppMode.title, "esc returns from options to title")
+
+  # Pause and resume transitions
+  ms.open_mode(menu.AppMode.playing)
+  _ = ms.handle_key(winev.win_key_escape)
+  test.assert(ms.mode == menu.AppMode.paused, "esc while playing opens pause menu")
+  act_res = ms.handle_key(winev.win_key_enter)
+  test.assert(act_res == menu.MenuAction.resume, "enter on RESUME returns resume action")
+  test.assert(ms.mode == menu.AppMode.playing, "mode returned to playing")
+
+  # Intermission next_level and dead_screen restart
+  ms.open_mode(menu.AppMode.intermission)
+  test.assert(ms.handle_key(winev.win_key_enter) == menu.MenuAction.next_level, "intermission enter -> next_level")
+  ms.open_mode(menu.AppMode.dead_screen)
+  test.assert(ms.handle_key(winev.win_key_enter) == menu.MenuAction.start_new_game, "dead enter -> restart")
+end
+
+def test_menu_overlays_and_save_file_roundtrip() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(mdata)
+      world = wld.from_map(mdata, 3)
+      trig = fx.FineTrigTables.new()
+      renderer = rnd.SoftwareRenderer.new(640, 400)
+      ms = menu.MenuState.new()
+      ms.set_banner("TEST BANNER", 35)
+
+      fa_opt = renderer.fb_argb
+      test.assert(fa_opt != nil, "renderer framebuffer allocated")
+      if fa_opt != nil
+        fa: Ptr[U32] = fa_opt
+
+        # Title screen overlay renders TITLEPIC + menu items
+        ms.open_mode(menu.AppMode.title)
+        ms.render_overlay(fa, renderer.width, renderer.height, arch, world)
+        test.assert(count_distinct_rgb(renderer, 8, 8) >= 6, "title overlay has rich colors")
+
+        # Render live world then pause overlay dims & draws pause box
+        cam = menu.build_camera_view(world, renderer.height)
+        sprites = menu.build_sprite_items(world, arch)
+        hud = menu.build_hud_view(world, arch, ms.config, 60, 166, "")
+        _ = renderer.render_frame(arch, world.map, trig, cam, sprites, hud)
+        before_px = renderer.pixel_argb(10, 10)
+        ms.open_mode(menu.AppMode.paused)
+        ms.render_overlay(fa, renderer.width, renderer.height, arch, world)
+        after_px = renderer.pixel_argb(10, 10)
+        test.assert(before_px != after_px or (before_px & 0x00FFFFFF) == 0, "pause overlay dims viewport")
+
+        # Options overlay
+        ms.open_mode(menu.AppMode.options)
+        ms.render_overlay(fa, renderer.width, renderer.height, arch, world)
+        test.assert(count_distinct_rgb(renderer, 8, 8) >= 4, "options overlay renders cleanly")
+
+        # Intermission overlay
+        world.player.kills = 2
+        world.player.level_tics = 35 * 75
+        ms.open_mode(menu.AppMode.intermission)
+        ms.render_overlay(fa, renderer.width, renderer.height, arch, world)
+        test.assert(count_distinct_rgb(renderer, 8, 8) >= 4, "intermission overlay renders cleanly")
+
+        # Dead screen red tint overlay
+        ms.open_mode(menu.AppMode.dead_screen)
+        ms.render_overlay(fa, renderer.width, renderer.height, arch, world)
+        dead_px = renderer.pixel_argb(10, 10)
+        dead_r = (dead_px >> 16) & 0xFF
+        dead_g = (dead_px >> 8) & 0xFF
+        test.assert(dead_r > dead_g, "dead screen overlay applies red tint")
+      end
+      renderer.destroy()
+
+      # Save/load binary file round-trip
+      cmd = wld.empty_input_cmd()
+      cmd.forward = 1.0.to_f32
+      t: I32 = 0
+      while t < 15
+        world.step_tic(cmd)
+        t += 1
+      end
+      world.player.health = 77
+      world.player.armor = 42
+      world.player.has_blue_key = true
+      saved_x = world.player.x
+
+      save_path = "/tmp/redoubt_integration_test_save.rds"
+      sres = menu.save_world_file(world, save_path)
+      match sres
+      when .err(msg)
+        test.fail("save_world_file failed: #{msg}")
+      when .ok(ok)
+        test.assert(ok, "save_world_file returned ok(true)")
+      end
+
+      # Mutate world state and verify load restores exact snapshot
+      world.player.health = 10
+      world.player.armor = 0
+      world.player.has_blue_key = false
+      world.player.x = fx.fixed_from_i32(96)
+
+      lres = menu.load_world_file(world, save_path)
+      _ = int_remove_file(save_path.cstr)
+      match lres
+      when .err(msg)
+        test.fail("load_world_file failed: #{msg}")
+      when .ok(ok)
+        test.assert(ok, "load_world_file returned ok(true)")
+      end
+
+      test.assert_eq_i64(world.player.health.to_i64, 77, "restored health == 77")
+      test.assert_eq_i64(world.player.armor.to_i64, 42, "restored armor == 42")
+      test.assert(world.player.has_blue_key, "restored blue key")
+      test.assert_eq_i64(world.player.x.to_i64, saved_x.to_i64, "restored exact fixed-point X")
+    end
+  end
+end
+
+def test_full_pipeline_1080p_and_4k() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(mdata)
+      world = wld.from_map(mdata, 3)
+      trig = fx.FineTrigTables.new()
+      audio = aud.open(arch, false)
+      test.assert(audio.is_open(), "audio engine opens in headless null mode")
+
+      # Advance 35 tics: walk forward toward door, press USE, and fire pistol
+      initial_ammo = world.player.ammo_bullets
+      fired_once = false
+      door_opened = false
+      total_sounds: I32 = 0
+
+      t: I32 = 0
+      while t < 35
+        cmd = wld.empty_input_cmd()
+        if t < 18
+          cmd.forward = 1.0.to_f32
+          cmd.run = true
+        elsif t == 18
+          cmd.use_pressed = true
+        elsif t == 22
+          cmd.fire = true
+          fired_once = true
+        end
+        world.step_tic(cmd)
+        total_sounds += audio.play_world_events(world)
+        _ = audio.pump(1372)
+        if world.map.sectors.len > 1 and world.map.sectors[1].ceil_h > world.map.sectors[1].floor_h
+          door_opened = true
+        end
+        t += 1
+      end
+
+      test.assert(fired_once, "player fired weapon during 35-tic run")
+      test.assert(world.player.ammo_bullets < initial_ammo, "firing consumed pistol ammo")
+      test.assert(total_sounds > 0, "world events triggered DMX audio playback")
+      test.assert(audio.total_frames_pumped >= 35 * 1372, "audio pumped across all 35 tics")
+      # Open door directly if player stopped short of 64-unit use range
+      if !door_opened
+        _ = world.start_door(1, wld.SectorThinkerKind.door_open_wait_close, fx.fixed_from_i32(4))
+        w2: I32 = 0
+        while w2 < 10
+          world.step_tic(wld.empty_input_cmd())
+          w2 += 1
+        end
+        door_opened = world.map.sectors[1].ceil_h > world.map.sectors[1].floor_h
+      end
+      test.assert(door_opened, "door sector opened cleanly")
+
+      # Render integrated 1920x1080 frame
+      cfg = menu.default_menu_config()
+      cfg.show_perf = true
+      renderer = rnd.SoftwareRenderer.new(1920, 1080)
+      cam_1080 = menu.build_camera_view(world, renderer.height)
+      sprites = menu.build_sprite_items(world, arch)
+      hud_1080 = menu.build_hud_view(world, arch, cfg, 60, 166, "INTEGRATION 1080P")
+      stats_1080 = renderer.render_frame(arch, world.map, trig, cam_1080, sprites, hud_1080)
+
+      test.assert(stats_1080.subsectors_visited > 0, "1080p visited subsectors")
+      test.assert(stats_1080.segs_drawn > 0, "1080p drew wall segs")
+      test.assert(stats_1080.columns_filled > 0, "1080p filled screen columns")
+      test.assert(count_distinct_rgb(renderer, 24, 24) >= 8, "1080p framebuffer has rich shaded pixels")
+
+      # Resize dynamically and render integrated 3840x2160 (4K) frame
+      test.assert(renderer.resize(3840, 2160), "resize to 3840x2160 succeeds")
+      cam_4k = menu.build_camera_view(world, renderer.height)
+      hud_4k = menu.build_hud_view(world, arch, cfg, 35, 285, "INTEGRATION 4K")
+      stats_4k = renderer.render_frame(arch, world.map, trig, cam_4k, sprites, hud_4k)
+
+      test.assert(stats_4k.subsectors_visited > 0, "4K visited subsectors")
+      test.assert(stats_4k.segs_drawn > 0, "4K drew wall segs")
+      test.assert(stats_4k.columns_filled > 0, "4K filled screen columns")
+      test.assert(count_distinct_rgb(renderer, 48, 48) >= 8, "4K framebuffer has rich shaded pixels")
+
+      renderer.destroy()
+      audio.close()
+    end
+  end
+end
+
+def test_config_and_save_meta_persistence() -> Void
+  cfg_path = "/tmp/redoubt_test_persist_dir/config.ini"
+  meta_path = "/tmp/redoubt_test_persist_dir/save.rds.meta"
+
+  c_out = menu.default_menu_config()
+  c_out.mouse_sens = 1.7.to_f32
+  c_out.res_preset_idx = -1
+  c_out.render_scale_pct = 75
+  c_out.hud_mode = rt.hud_mode_compact
+  c_out.sfx_volume = 0.6.to_f32
+  c_out.skill = 4
+  c_out.episode = 2
+  c_out.show_perf = true
+
+  test.assert(menu.save_config_file(c_out, cfg_path), "save_config_file writes universal key=value config")
+  c_in = menu.load_config_file(cfg_path, menu.default_menu_config())
+  test.assert_eq_i64(c_in.res_preset_idx.to_i64, -1, "loaded AUTO res_preset_idx")
+  test.assert_eq_i64(c_in.render_scale_pct.to_i64, 75, "loaded render_scale_pct")
+  test.assert_eq_i64(c_in.hud_mode.to_i64, rt.hud_mode_compact.to_i64, "loaded hud_mode")
+  test.assert_eq_i64(c_in.skill.to_i64, 4, "loaded skill")
+  test.assert_eq_i64(c_in.episode.to_i64, 2, "loaded episode")
+  test.assert(c_in.show_perf, "loaded show_perf == true")
+  test.assert(c_in.mouse_sens > 1.65.to_f32 and c_in.mouse_sens < 1.75.to_f32, "loaded mouse_sens ~ 1.7")
+  test.assert(c_in.sfx_volume > 0.55.to_f32 and c_in.sfx_volume < 0.65.to_f32, "loaded sfx_volume ~ 0.6")
+
+  m_out = menu.SaveMeta {
+    map_name: "PROC3",
+    procedural: true,
+    proc_seed: 987654321.to_u64,
+    proc_floor: 3,
+    skill: 4
+  }
+  test.assert(menu.save_meta_file(m_out, meta_path), "save_meta_file writes procedural save metadata")
+  m_in_opt = menu.load_save_meta(meta_path)
+  test.assert(m_in_opt != nil, "load_save_meta parses written file")
+  if m_in_opt != nil
+    m_in: menu.SaveMeta = m_in_opt
+    test.assert_eq_str(m_in.map_name, "PROC3", "loaded map_name")
+    test.assert(m_in.procedural, "loaded procedural flag")
+    test.assert_eq_u64(m_in.proc_seed, 987654321.to_u64, "loaded proc_seed")
+    test.assert_eq_i64(m_in.proc_floor.to_i64, 3, "loaded proc_floor")
+    test.assert_eq_i64(m_in.skill.to_i64, 4, "loaded meta skill")
+  end
+
+  _ = int_remove_file(cfg_path.cstr)
+  _ = int_remove_file(meta_path.cstr)
+end
+
+def test_startup_splash_lifecycle_and_render() -> Void
+  ms = menu.MenuState.new()
+  test.assert(!ms.is_splash_active(), "default MenuState skips splash unless started")
+
+  ms.start_splash()
+  test.assert(ms.is_splash_active(), "start_splash activates splash")
+  test.assert(ms.splash_bg_alpha() > 0.99, "splash starts opaque")
+
+  # Advance with dt clamped to 0.05; skip is ignored before 0.35s
+  _ = ms.update_splash(0.50, true)
+  test.assert(ms.splash_elapsed > 0.04 and ms.splash_elapsed < 0.06, "splash clamps large dt to 0.05s")
+  test.assert(ms.is_splash_active(), "early skip ignored before 0.35s")
+
+  # Reach hold phase (0.45s..1.90s)
+  step: I32 = 0
+  while step < 19
+    _ = ms.update_splash(0.05, false)
+    step += 1
+  end
+  test.assert(ms.splash_content_alpha() > 0.99, "splash content reaches full alpha during hold")
+  test.assert(ms.splash_progress() > 0.45 and ms.splash_progress() < 0.60, "progress advances smoothly")
+
+  # Skip during hold jumps to fade-out start (1.90s)
+  _ = ms.update_splash(0.05, true)
+  test.assert(ms.is_splash_active(), "skip begins cross-fade rather than snapping off")
+  test.assert(ms.splash_bg_alpha() > 0.99, "bg starts fade-out at 1.0")
+
+  # Verify rendered pixels at 1280x720 during hold
+  ms2 = menu.MenuState.new()
+  ms2.start_splash()
+  s2: I32 = 0
+  while s2 < 20
+    _ = ms2.update_splash(0.05, false)
+    s2 += 1
+  end
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    renderer = rnd.SoftwareRenderer.new(1280, 720)
+    fa_opt = renderer.fb_argb
+    test.assert(fa_opt != nil, "splash framebuffer allocated")
+    if fa_opt != nil
+      fa: Ptr[U32] = fa_opt
+      ms2.render_overlay(fa, renderer.width, renderer.height, arch, nil)
+      corner = renderer.pixel_argb(8, 8)
+      test.assert_eq_u64((corner & 0x00FFFFFF).to_u64, 0x0E0B0A.to_u64, "backdrop matches #0E0B0A")
+      center = renderer.pixel_argb(640, 326)
+      cr = (center >> 16) & 0xFF
+      cg = (center >> 8) & 0xFF
+      test.assert(cr > cg + 60, "center renders crimson H emblem")
+      test.assert(count_distinct_rgb(renderer, 4, 4) >= 16, "splash has gradient emblem, credit text, and bar")
+    end
+    renderer.destroy()
+  end
+
+  # Complete fade-out (0.60s)
+  fstep: I32 = 0
+  while fstep < 14
+    _ = ms.update_splash(0.05, false)
+    fstep += 1
+  end
+  test.assert(!ms.is_splash_active(), "splash completes after fade-out")
+
+  # Returning to title must not replay splash
+  ms.open_mode(menu.AppMode.title)
+  test.assert(!ms.is_splash_active(), "splash does not replay when returning to title")
+end

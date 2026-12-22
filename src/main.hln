@@ -1,0 +1,1150 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# redoubt playable engine entrypoint: CLI parsing, IWAD/PWAD auto-discovery and
+# loading, headless PNG/PPM frame dumping, interactive hlwin display loop,
+# continuous held-key + pointer-lock mouselook + hl_gamepad input, fixed 35 Hz
+# gameplay simulation, spatial DMX audio, vector automap, and menu overlays.
+
+import "std/env" as env
+import "std/str" as str
+import "osmium/hal_clock" as oclk
+import "hlwin/events" as winev
+import "hlwin/window" as hlwin
+import "hl_cli/lib" as cli
+import "hl_gamepad/lib" as gpad
+import "fixed" as fx
+import "wad" as wad
+import "map" as mapmod
+import "demo_wad" as dw
+import "procgen" as pg
+import "world" as wld
+import "audio" as aud
+import "render_types" as rt
+import "render" as rnd
+import "automap" as am
+import "menu" as menu
+
+const redoubt_version: String = "0.1.0"
+const tic_dt_seconds: F64 = 1.0 / 35.0
+
+def ascii_lower_byte(b: U8) -> U8
+  if b >= 65 and b <= 90
+    return b + 32
+  end
+  b
+end
+
+def ends_with_png(path: String) -> Bool
+  if path.len < 4
+    return false
+  end
+  n = path.len
+  path[n - 4] == 46 and ascii_lower_byte(path[n - 3]) == 112 and ascii_lower_byte(path[n - 2]) == 110 and ascii_lower_byte(path[n - 1]) == 103
+end
+
+def is_valid_map_at(arch: wad.WadArchive, idx: I32) -> Bool
+  if idx < 0 or idx.to_usize >= arch.lumps.len
+    return false
+  end
+  arch.find_lump_in_range(idx, 11, "THINGS") >= 0 and arch.find_lump_in_range(idx, 11, "LINEDEFS") >= 0 and arch.find_lump_in_range(idx, 11, "SECTORS") >= 0 and arch.find_lump_in_range(idx, 11, "VERTEXES") >= 0
+end
+
+def find_first_map(arch: wad.WadArchive) -> String
+  e1m1 = arch.find_lump("E1M1")
+  if e1m1 >= 0 and is_valid_map_at(arch, e1m1)
+    return "E1M1"
+  end
+  map01 = arch.find_lump("MAP01")
+  if map01 >= 0 and is_valid_map_at(arch, map01)
+    return "MAP01"
+  end
+  i: Usize = 0
+  while i < arch.lumps.len
+    if is_valid_map_at(arch, i.to_i32)
+      return arch.lumps[i].name
+    end
+    i += 1
+  end
+  "E1M1"
+end
+
+def format_two_digits(n: I32) -> String
+  if n < 10
+    return "0#{n}"
+  end
+  "#{n}"
+end
+
+def next_map_name(arch: wad.WadArchive, current_map: String, secret_exit: Bool) -> String
+  norm = wad.normalize_lump_name(current_map)
+  # Classic ExMy episode maps
+  if norm.len == 4 and norm[0] == 69 and norm[2] == 77
+    ep = (norm[1] - 48).to_i32
+    lv = (norm[3] - 48).to_i32
+    if ep >= 1 and ep <= 9 and lv >= 1 and lv <= 9
+      cand = ""
+      if secret_exit
+        cand = "E#{ep}M9"
+      elsif lv == 9
+        if ep == 1 cand = "E1M4"
+        elsif ep == 2 cand = "E2M6"
+        elsif ep == 3 cand = "E3M7"
+        else cand = "E#{ep}M3" end
+      elsif lv < 8
+        cand = "E#{ep}M#{lv + 1}"
+      else
+        cand = "E#{ep + 1}M1"
+      end
+      cidx = arch.find_lump(cand)
+      if cidx >= 0 and is_valid_map_at(arch, cidx)
+        return cand
+      end
+    end
+  end
+
+  # Commercial MAPxx maps
+  if norm.len == 5 and norm[0] == 77 and norm[1] == 65 and norm[2] == 80
+    d1 = (norm[3] - 48).to_i32
+    d2 = (norm[4] - 48).to_i32
+    if d1 >= 0 and d1 <= 9 and d2 >= 0 and d2 <= 9
+      num = d1 * 10 + d2
+      next_num = num + 1
+      if secret_exit and num == 15
+        next_num = 31
+      elsif secret_exit and num == 31
+        next_num = 32
+      elsif num == 31 or num == 32
+        next_num = 16
+      end
+      if next_num >= 1 and next_num <= 99
+        cand = "MAP#{format_two_digits(next_num)}"
+        cidx = arch.find_lump(cand)
+        if cidx >= 0 and is_valid_map_at(arch, cidx)
+          return cand
+        end
+      end
+    end
+  end
+
+  # Fall back to current map if WAD only contains one level
+  if arch.find_lump(norm) >= 0 and is_valid_map_at(arch, arch.find_lump(norm))
+    return norm
+  end
+  find_first_map(arch)
+end
+
+@[nogc]
+def bitset_key_down(bits: StaticArray[U64, 4], key: U8) -> Bool
+  if key == winev.win_key_none
+    return false
+  end
+  word = (key >> 6).to_usize
+  bit = (key & 63).to_u64
+  mask: U64 = 1.to_u64 << bit
+  (bits[word] & mask) != 0
+end
+
+@[nogc]
+def key_just_pressed(cur: StaticArray[U64, 4], prev: StaticArray[U64, 4], key: U8) -> Bool
+  bitset_key_down(cur, key) and !bitset_key_down(prev, key)
+end
+
+def cycle_owned_weapon(world: wld.WorldState, dir: I32) -> I32
+  cur = wld.weapon_to_i32(world.player.active_weapon)
+  step: I32 = 1
+  while step <= 8
+    cand = cur + dir * step
+    while cand < 1 cand += 8 end
+    while cand > 8 cand -= 8 end
+    if world.player.owned_weapons[cand.to_usize]
+      return cand
+    end
+    step += 1
+  end
+  0
+end
+
+def build_cli_app() -> cli.CliApp
+  app = cli.CliApp.new(
+    "redoubt",
+    redoubt_version,
+    "Independent 32-bit ARGB8888 2.5D WAD/BSP engine written in H (320x200 to 4K 3840x2160)"
+  )
+  app.flag("demo", "", "demo", "Use built-in procedural demo IWAD")
+  app.flag("procedural", "", "procedural", "Play endless procedurally generated floors with a boss at the end of every level")
+  app.i64_opt("seed", "", "seed", "Seed for --procedural mode (0 = random)", "0")
+  app.opt("iwad", "", "iwad", "Path to IWAD file (e.g. Freedoom or compatible IWAD)")
+  app.multi_opt("pwad", "", "pwad", "Path to PWAD override file (repeatable)")
+  app.opt("warp", "", "warp", "Start directly on map (e.g. E1M1, E1M2, MAP01)")
+  app.i64_opt("skill", "", "skill", "Difficulty skill 1..5", "3")
+  app.opt("res", "", "res", "Resolution preset or WxH (auto, 320x200..2160p/4k)", "auto")
+  app.i64_opt("scale", "", "scale", "Internal render scale percent (50, 75, 100)", "100")
+  app.flag("fullscreen", "", "fullscreen", "Launch in fullscreen mode")
+  app.flag("no-audio", "", "no-audio", "Disable audio output device (use null sink)")
+  app.opt("backend", "", "backend", "Display backend (auto, wayland, x11, win32, cocoa)", "auto")
+  app.opt("headless-dump", "", "headless-dump", "Render headless and dump PNG/PPM to path")
+  app.i64_opt("tics", "", "tics", "Number of 35 Hz simulation tics for --headless-dump", "1")
+  app.flag("skip-title", "", "skip-title", "Skip title screen and enter gameplay immediately")
+  app
+end
+
+def load_wad_archive(
+  use_demo: Bool,
+  iwad_opt: String?,
+  pwads: Array[String]
+) -> wad.WadArchive?
+  arch_opt: wad.WadArchive? = nil
+  if use_demo
+    match wad.load_bytes(dw.build_demo_iwad())
+    when .ok(a)
+      arch_opt = a
+      puts("redoubt: loaded built-in demo IWAD")
+    when .err(msg)
+      puts("redoubt: failed to build demo IWAD: #{msg}")
+      return nil
+    end
+  elsif iwad_opt != nil
+    ipath: String = iwad_opt
+    match wad.load_iwad(ipath)
+    when .ok(a)
+      arch_opt = a
+      puts("redoubt: loaded IWAD '#{ipath}' (#{a.lumps.len} lumps, #{a.textures.len} textures, #{a.flats.len} flats)")
+    when .err(msg)
+      puts("redoubt: error: #{msg}")
+      return nil
+    end
+  else
+    candidates = Array[String].new()
+    candidates.push(".local-wads/freedoom1.wad")
+    candidates.push(".local-wads/freedoom2.wad")
+    candidates.push("freedoom1.wad")
+    candidates.push("freedoom2.wad")
+    candidates.push("DOOM1.WAD")
+    xdg_opt = env.get("XDG_DATA_HOME")
+    if xdg_opt != nil
+      xdg: String = xdg_opt
+      if xdg.len > 0
+        candidates.push("#{xdg}/redoubt/freedoom1.wad")
+        candidates.push("#{xdg}/redoubt/freedoom2.wad")
+      end
+    end
+    home_opt = env.get("HOME")
+    if home_opt != nil
+      home: String = home_opt
+      if home.len > 0
+        candidates.push("#{home}/.local/opt/redoubt/share/redoubt/freedoom1.wad")
+        candidates.push("#{home}/.local/opt/redoubt/share/redoubt/freedoom2.wad")
+        candidates.push("#{home}/.local/share/redoubt/freedoom1.wad")
+        candidates.push("#{home}/.local/share/redoubt/freedoom2.wad")
+      end
+    end
+    candidates.push("/opt/redoubt/share/redoubt/freedoom1.wad")
+    candidates.push("/opt/redoubt/share/redoubt/freedoom2.wad")
+    candidates.push("/usr/local/opt/redoubt/share/redoubt/freedoom1.wad")
+    candidates.push("/usr/local/opt/redoubt/share/redoubt/freedoom2.wad")
+    candidates.push("/opt/homebrew/share/redoubt/freedoom1.wad")
+    candidates.push("/opt/homebrew/share/redoubt/freedoom2.wad")
+    candidates.push("/home/linuxbrew/.linuxbrew/share/redoubt/freedoom1.wad")
+    candidates.push("/home/linuxbrew/.linuxbrew/share/redoubt/freedoom2.wad")
+    candidates.push("/usr/share/games/doom/freedoom1.wad")
+    candidates.push("/usr/share/doom/freedoom1.wad")
+    candidates.push("/usr/local/share/doom/freedoom1.wad")
+    localapp_opt = env.get("LOCALAPPDATA")
+    if localapp_opt != nil
+      localapp: String = localapp_opt
+      if localapp.len > 0
+        candidates.push("#{localapp}/Programs/redoubt/share/redoubt/freedoom1.wad")
+        candidates.push("#{localapp}/Programs/redoubt/share/redoubt/freedoom2.wad")
+      end
+    end
+    appdata_opt = env.get("APPDATA")
+    if appdata_opt != nil
+      appdata: String = appdata_opt
+      if appdata.len > 0
+        candidates.push("#{appdata}/redoubt/freedoom1.wad")
+        candidates.push("#{appdata}/redoubt/freedoom2.wad")
+      end
+    end
+    progfiles_opt = env.get("ProgramFiles")
+    if progfiles_opt != nil
+      progfiles: String = progfiles_opt
+      if progfiles.len > 0
+        candidates.push("#{progfiles}/redoubt/share/redoubt/freedoom1.wad")
+        candidates.push("#{progfiles}/redoubt/share/redoubt/freedoom2.wad")
+      end
+    end
+    ci: Usize = 0
+    while ci < candidates.len
+      cand = candidates[ci]
+      match wad.load_iwad(cand)
+      when .ok(a)
+        arch_opt = a
+        puts("redoubt: auto-loaded IWAD '#{cand}' (#{a.lumps.len} lumps)")
+        break
+      when .err(_)
+      end
+      ci += 1
+    end
+    if arch_opt == nil
+      puts("redoubt: no local IWAD found; falling back to built-in --demo IWAD")
+      match wad.load_bytes(dw.build_demo_iwad())
+      when .ok(a)
+        arch_opt = a
+      when .err(msg)
+        puts("redoubt: failed to build demo IWAD: #{msg}")
+        return nil
+      end
+    end
+  end
+
+  if arch_opt == nil
+    return nil
+  end
+  arch: wad.WadArchive = arch_opt
+  pi: Usize = 0
+  while pi < pwads.len
+    ppath = pwads[pi]
+    match arch.merge_pwad(ppath)
+    when .ok(_)
+      puts("redoubt: merged PWAD '#{ppath}'")
+    when .err(msg)
+      puts("redoubt: error: #{msg}")
+      return nil
+    end
+    pi += 1
+  end
+  arch
+end
+
+def main() -> I32
+  app = build_cli_app()
+  parse_res = app.parse_env()
+  matches_opt: cli.CliMatches? = nil
+  match parse_res
+  when .err(msg)
+    puts("redoubt: #{msg}")
+    puts(app.format_help())
+    return 1
+  when .ok(m)
+    matches_opt = m
+  end
+  if matches_opt == nil
+    return 1
+  end
+  matches: cli.CliMatches = matches_opt
+
+  if matches.is_help()
+    puts(matches.help_text)
+    return 0
+  end
+  if matches.is_version()
+    puts(matches.version_text)
+    return 0
+  end
+
+  use_demo = matches.get_flag("demo")
+  procedural_mode = matches.get_flag("procedural")
+  seed_in = matches.get_i64_or("seed", 0)
+  proc_seed: U64 = 0
+  if seed_in > 0
+    proc_seed = seed_in.to_u64
+  else
+    ns = oclk.osmium_clock_now_ns()
+    proc_seed = ns.to_u64 ^ 0x9E3779B97F4A7C15.to_u64
+    if proc_seed == 0 proc_seed = 0x1337C0DE.to_u64 end
+  end
+  proc_floor: I32 = 1
+  iwad_opt = matches.get_str("iwad")
+  pwads = matches.get_strs("pwad")
+  warp_opt = matches.get_str("warp")
+  skill = matches.get_i64_or("skill", 3).to_i32
+  if skill < 1 skill = 1 end
+  if skill > 5 skill = 5 end
+
+  res_str = str.to_lower(matches.get_str_or("res", "auto"))
+  auto_res = res_str == "auto"
+  base_dims = rt.preset_dimensions(rt.ResolutionPreset.r1080p)
+  if !auto_res
+    parsed_dims = rt.parse_resolution_preset(res_str)
+    if parsed_dims != nil
+      base_dims = parsed_dims
+    else
+      puts("redoubt: invalid resolution '#{res_str}' (try auto, 320x200, 640x400, 720p, 1080p, 1440p, 2160p, 4k, or WxH)")
+      return 1
+    end
+  end
+
+  scale_pct = matches.get_i64_or("scale", 100).to_i32
+  if scale_pct <= 62
+    scale_pct = 50
+  elsif scale_pct <= 87
+    scale_pct = 75
+  else
+    scale_pct = 100
+  end
+
+  fullscreen = matches.get_flag("fullscreen")
+  no_audio = matches.get_flag("no-audio")
+  backend_str = str.to_lower(matches.get_str_or("backend", "auto"))
+  requested_backend = hlwin.parse_backend_name(backend_str)
+  headless_dump_opt = matches.get_str("headless-dump")
+  dump_tics = matches.get_i64_or("tics", 1).to_i32
+  if dump_tics < 0 dump_tics = 0 end
+  skip_title = matches.get_flag("skip-title") or use_demo or procedural_mode or warp_opt != nil or headless_dump_opt != nil
+
+  arch_opt = load_wad_archive(use_demo, iwad_opt, pwads)
+  if arch_opt == nil
+    return 1
+  end
+  arch: wad.WadArchive = arch_opt
+
+  active_map_name = find_first_map(arch)
+  if warp_opt != nil
+    active_map_name = wad.normalize_lump_name(warp_opt)
+  end
+
+  world_opt: wld.WorldState? = nil
+  if procedural_mode
+    pg_res = pg.generate_procedural_map(arch, proc_seed, proc_floor)
+    active_map_name = pg_res.map.name
+    w = wld.from_map(pg_res.map, skill)
+    w.scale_boss_for_floor(proc_floor)
+    w.set_message("FLOOR #{proc_floor} - BOSS: #{pg_res.boss_name}")
+    world_opt = w
+  else
+    match mapmod.load_map(arch, active_map_name)
+    when .ok(mdata)
+      world_opt = wld.from_map(mdata, skill)
+    when .err(msg)
+      puts("redoubt: failed to load map '#{active_map_name}': #{msg}")
+      return 1
+    end
+  end
+  if world_opt == nil
+    return 1
+  end
+  world: wld.WorldState = world_opt
+
+  trig = fx.FineTrigTables.new()
+  config_path = menu.default_config_path()
+  cfg = menu.default_menu_config()
+  cfg.res_preset_idx = -1
+  if headless_dump_opt == nil
+    cfg = menu.load_config_file(config_path, cfg)
+  end
+  if matches.is_present("res")
+    if auto_res
+      cfg.res_preset_idx = -1
+    else
+      cfg.res_preset_idx = menu.preset_idx_for_dims(base_dims.width, base_dims.height)
+    end
+  elsif cfg.res_preset_idx >= 0
+    auto_res = false
+    base_dims = rt.preset_dimensions(menu.preset_for_idx(cfg.res_preset_idx))
+  else
+    auto_res = true
+  end
+  if matches.is_present("scale")
+    cfg.render_scale_pct = scale_pct
+  end
+  if matches.is_present("skill")
+    cfg.skill = skill
+  else
+    skill = cfg.skill
+    world.skill = skill
+  end
+
+  render_dims = menu.scaled_render_dims(base_dims, cfg.render_scale_pct)
+  renderer = rnd.SoftwareRenderer.new(render_dims.width, render_dims.height)
+
+  # --- Headless Dump Mode ---
+  if headless_dump_opt != nil
+    dump_path: String = headless_dump_opt
+    audio_hl = aud.open(arch, false)
+    audio_hl.set_volume(cfg.sfx_volume)
+    idle_cmd = wld.empty_input_cmd()
+    t: I32 = 0
+    while t < dump_tics
+      world.step_tic(idle_cmd)
+      _ = audio_hl.play_world_events(world)
+      _ = audio_hl.pump(1372)
+      t += 1
+    end
+
+    cam = menu.build_camera_view(world, renderer.height)
+    sprites = menu.build_sprite_items(world, arch)
+    hud = menu.build_hud_view(world, arch, cfg, 35, 286, "")
+    stats = renderer.render_frame(arch, world.map, trig, cam, sprites, hud)
+
+    saved = false
+    if ends_with_png(dump_path)
+      saved = renderer.save_png(dump_path)
+    else
+      saved = renderer.save_ppm(dump_path)
+    end
+
+    audio_hl.close()
+    renderer.destroy()
+
+    if !saved
+      puts("redoubt: failed to write headless dump '#{dump_path}'")
+      return 1
+    end
+    puts("redoubt: dumped '#{dump_path}' (#{render_dims.width}x#{render_dims.height}, map=#{world.map.name}, tics=#{dump_tics}, subsectors=#{stats.subsectors_visited}, segs=#{stats.segs_drawn}, visplanes=#{stats.visplanes_drawn}, sprites=#{stats.sprites_drawn})")
+    return 0
+  end
+
+  # --- Live Interactive Window Mode ---
+  win_w = base_dims.width
+  win_h = base_dims.height
+  if !fullscreen and win_w > 1280
+    win_w = 1280
+    win_h = 720
+  end
+
+  win = hlwin.window_empty()
+  if !hlwin.window_open_mode(&win, "redoubt".cstr, win_w, win_h, requested_backend, fullscreen)
+    puts("redoubt: failed to open display window (backend=#{backend_str}); use --headless-dump <path> for headless rendering")
+    renderer.destroy()
+    return 1
+  end
+  puts("redoubt: window opened on #{hlwin.window_backend_label(&win)} (window=#{win_w}x#{win_h}, render=#{render_dims.width}x#{render_dims.height}, map=#{world.map.name})")
+
+  audio = aud.open(arch, !no_audio)
+  audio.set_volume(cfg.sfx_volume)
+
+  gm = gpad.GamepadManager.new(4)
+  _ = gm.scan_devices()
+
+  mstate = menu.MenuState.new(cfg)
+  if skip_title
+    mstate.open_mode(menu.AppMode.playing)
+  else
+    mstate.open_mode(menu.AppMode.title)
+    mstate.start_splash()
+  end
+
+  am_state = am.default_automap_state()
+  prev_keys = StaticArray[U64, 4].zero()
+  running = true
+  shot_counter: I32 = 1
+
+  pending_mouse_dx: I32 = 0
+  pending_mouse_dy: I32 = 0
+  pending_use = false
+  pending_weapon: I32 = 0
+
+  tic_accum: F64 = 0.0
+  last_time = oclk.osmium_clock_now_seconds()
+  last_gpad_scan = last_time
+  fps_frames: I32 = 0
+  fps_timer: F64 = 0.0
+  measured_fps: I32 = 60
+  frame_ms_x10: I32 = 167
+
+  while running and !hlwin.window_is_closed(&win)
+    frame_start = oclk.osmium_clock_now_seconds()
+    dt = frame_start - last_time
+    last_time = frame_start
+    if dt < 0.0 dt = 0.0 end
+    if dt > 0.1 dt = 0.1 end
+
+    # Poll window events & gamepad
+    hlwin.window_begin_frame_input(&win)
+    _ = hlwin.window_pump_events(&win, 1)
+    if hlwin.window_is_closed(&win)
+      break
+    end
+
+    if frame_start - last_gpad_scan >= 2.0
+      last_gpad_scan = frame_start
+      if !gm.state(0).connected
+        _ = gm.scan_devices()
+      end
+    end
+    gm.poll()
+    gs = gm.state(0)
+
+    inp = hlwin.window_input(&win)
+    cur_keys = inp.keys_down
+
+    # Global function shortcuts (F3 perf, F5/F6 resolution, F11 fullscreen, F12 screenshot)
+    if key_just_pressed(cur_keys, prev_keys, winev.win_key_f3)
+      c = mstate.config
+      c.show_perf = !c.show_perf
+      mstate.config = c
+      if c.show_perf
+        mstate.set_banner("PERF HUD: ON", 70)
+      else
+        mstate.set_banner("PERF HUD: OFF", 70)
+      end
+      _ = menu.save_config_file(mstate.config, config_path)
+    end
+
+    res_step: I32 = 0
+    if key_just_pressed(cur_keys, prev_keys, winev.win_key_f5)
+      res_step = -1
+    elsif key_just_pressed(cur_keys, prev_keys, winev.win_key_f6)
+      res_step = 1
+    end
+    if res_step != 0
+      c = mstate.config
+      idx = c.res_preset_idx + res_step
+      if idx < -1 idx = 5 end
+      if idx > 5 idx = -1 end
+      c.res_preset_idx = idx
+      mstate.config = c
+      _ = menu.save_config_file(mstate.config, config_path)
+      if idx < 0
+        pb_cur = hlwin.window_pixel_buffer(&win)
+        if pb_cur.width > 0 and pb_cur.height > 0
+          base_dims = rt.clamp_render_dimensions(pb_cur.width, pb_cur.height)
+        end
+        render_dims = menu.scaled_render_dims(base_dims, c.render_scale_pct)
+        _ = renderer.resize(render_dims.width, render_dims.height)
+        mstate.set_banner("RES: AUTO #{render_dims.width}X#{render_dims.height} (#{c.render_scale_pct}%)", 90)
+      else
+        base_dims = rt.preset_dimensions(menu.preset_for_idx(idx))
+        render_dims = menu.scaled_render_dims(base_dims, c.render_scale_pct)
+        _ = renderer.resize(render_dims.width, render_dims.height)
+        mstate.set_banner("RES: #{render_dims.width}X#{render_dims.height} (#{c.render_scale_pct}%)", 90)
+      end
+    end
+
+    # Automatically adapt render resolution to the active window/monitor size in AUTO mode
+    if mstate.config.res_preset_idx < 0
+      pb_auto = hlwin.window_pixel_buffer(&win)
+      if pb_auto.width > 0 and pb_auto.height > 0
+        auto_base = rt.clamp_render_dimensions(pb_auto.width, pb_auto.height)
+        auto_dims = menu.scaled_render_dims(auto_base, mstate.config.render_scale_pct)
+        if auto_dims.width != renderer.width or auto_dims.height != renderer.height
+          base_dims = auto_base
+          render_dims = auto_dims
+          _ = renderer.resize(render_dims.width, render_dims.height)
+        end
+      end
+    end
+
+    if inp.f11_pressed or key_just_pressed(cur_keys, prev_keys, winev.win_key_f11)
+      hlwin.window_set_fullscreen(&win, !hlwin.window_is_fullscreen(&win))
+    end
+
+    if key_just_pressed(cur_keys, prev_keys, winev.win_key_f12)
+      shot_path = "redoubt_shot_#{shot_counter}.png"
+      shot_counter += 1
+      if renderer.save_png(shot_path)
+        mstate.set_banner("SAVED #{shot_path}", 105)
+      else
+        mstate.set_banner("SCREENSHOT FAILED", 105)
+      end
+    end
+
+    # Collect edge-triggered navigation keys for menu or mode transitions
+    esc_edge = inp.escape_pressed or key_just_pressed(cur_keys, prev_keys, winev.win_key_escape)
+    enter_edge = inp.enter_pressed or key_just_pressed(cur_keys, prev_keys, winev.win_key_enter)
+    space_edge = key_just_pressed(cur_keys, prev_keys, winev.win_key_space)
+    tab_edge = inp.tab_pressed or key_just_pressed(cur_keys, prev_keys, winev.win_key_tab)
+    up_edge = inp.key_up or key_just_pressed(cur_keys, prev_keys, winev.win_key_up)
+    down_edge = inp.key_down or key_just_pressed(cur_keys, prev_keys, winev.win_key_down)
+    left_edge = inp.key_left or key_just_pressed(cur_keys, prev_keys, winev.win_key_left)
+    right_edge = inp.key_right or key_just_pressed(cur_keys, prev_keys, winev.win_key_right)
+
+    # Map gamepad buttons to menu / pause / automap edge events
+    if gs.connected
+      if gpad.just_pressed(gs, gpad.btn_start)
+        esc_edge = true
+      end
+      if gpad.just_pressed(gs, gpad.btn_back)
+        tab_edge = true
+      end
+      if mstate.mode != menu.AppMode.playing
+        if gpad.just_pressed(gs, gpad.btn_dpad_up) up_edge = true end
+        if gpad.just_pressed(gs, gpad.btn_dpad_down) down_edge = true end
+        if gpad.just_pressed(gs, gpad.btn_dpad_left) left_edge = true end
+        if gpad.just_pressed(gs, gpad.btn_dpad_right) right_edge = true end
+        if gpad.just_pressed(gs, gpad.btn_a) enter_edge = true end
+        if gpad.just_pressed(gs, gpad.btn_b) esc_edge = true end
+      end
+    end
+
+    if mstate.mode != menu.AppMode.playing
+      if hlwin.window_is_pointer_locked(&win)
+        _ = hlwin.window_set_pointer_lock(&win, false)
+      end
+      hlwin.window_set_cursor(&win, winev.CursorShape.default)
+
+      menu_key: U8 = winev.win_key_none
+      if esc_edge
+        menu_key = winev.win_key_escape
+      elsif enter_edge or space_edge
+        menu_key = winev.win_key_enter
+      elsif up_edge or key_just_pressed(cur_keys, prev_keys, winev.win_key_w)
+        menu_key = winev.win_key_up
+      elsif down_edge or key_just_pressed(cur_keys, prev_keys, winev.win_key_s)
+        menu_key = winev.win_key_down
+      elsif left_edge or key_just_pressed(cur_keys, prev_keys, winev.win_key_a)
+        menu_key = winev.win_key_left
+      elsif right_edge or key_just_pressed(cur_keys, prev_keys, winev.win_key_d)
+        menu_key = winev.win_key_right
+      end
+
+      if mstate.is_splash_active()
+        skip_splash = enter_edge or space_edge or esc_edge or inp.mouse_pressed or (gs.connected and (gpad.just_pressed(gs, gpad.btn_a) or gpad.just_pressed(gs, gpad.btn_b)))
+        _ = mstate.update_splash(dt, skip_splash)
+      elsif menu_key != winev.win_key_none
+        prev_menu_mode = mstate.mode
+        act = mstate.handle_key(menu_key)
+        audio.set_volume(mstate.config.sfx_volume)
+        if prev_menu_mode == menu.AppMode.options or prev_menu_mode == menu.AppMode.title
+          _ = menu.save_config_file(mstate.config, config_path)
+        end
+        match act
+        when .none
+        when .start_new_game
+          if procedural_mode
+            proc_floor = 1
+            pg_res = pg.generate_procedural_map(arch, proc_seed, proc_floor)
+            active_map_name = pg_res.map.name
+            world = wld.from_map(pg_res.map, mstate.config.skill)
+            world.scale_boss_for_floor(proc_floor)
+            am_state.active = false
+            mstate.open_mode(menu.AppMode.playing)
+            mstate.set_banner("FLOOR #{proc_floor} - BOSS: #{pg_res.boss_name}", 105)
+          else
+            match mapmod.load_map(arch, active_map_name)
+            when .ok(mdata)
+              world = wld.from_map(mdata, mstate.config.skill)
+              am_state.active = false
+              mstate.open_mode(menu.AppMode.playing)
+              mstate.set_banner("LEVEL: #{world.map.name}", 70)
+            when .err(msg)
+              mstate.set_banner("MAP ERR: #{msg}", 105)
+            end
+          end
+        when .start_procedural
+          procedural_mode = true
+          proc_floor = 1
+          if seed_in <= 0
+            ns2 = oclk.osmium_clock_now_ns()
+            proc_seed = ns2.to_u64 ^ 0x9E3779B97F4A7C15.to_u64
+            if proc_seed == 0 proc_seed = 0x1337C0DE.to_u64 end
+          end
+          pg_res = pg.generate_procedural_map(arch, proc_seed, proc_floor)
+          active_map_name = pg_res.map.name
+          world = wld.from_map(pg_res.map, mstate.config.skill)
+          world.scale_boss_for_floor(proc_floor)
+          am_state.active = false
+          mstate.open_mode(menu.AppMode.playing)
+          mstate.set_banner("FLOOR 1 - BOSS: #{pg_res.boss_name}", 105)
+        when .resume
+          mstate.open_mode(menu.AppMode.playing)
+        when .save_game
+          smeta = menu.SaveMeta {
+            map_name: world.map.name,
+            procedural: procedural_mode,
+            proc_seed: proc_seed,
+            proc_floor: proc_floor,
+            skill: mstate.config.skill
+          }
+          match menu.save_world_file(world, mstate.save_path)
+          when .ok(_)
+            _ = menu.save_meta_file(smeta, menu.save_meta_path(mstate.save_path))
+            mstate.set_banner("GAME SAVED", 105)
+          when .err(msg)
+            mstate.set_banner("SAVE FAILED", 105)
+            puts("redoubt: save error: #{msg}")
+          end
+        when .load_game
+          meta_opt = menu.load_save_meta(menu.save_meta_path(mstate.save_path))
+          load_ready = true
+          if meta_opt != nil
+            meta: menu.SaveMeta = meta_opt
+            if meta.procedural
+              procedural_mode = true
+              proc_seed = meta.proc_seed
+              proc_floor = meta.proc_floor
+              pg_l = pg.generate_procedural_map(arch, proc_seed, proc_floor)
+              active_map_name = pg_l.map.name
+              world = wld.from_map(pg_l.map, meta.skill)
+              world.scale_boss_for_floor(proc_floor)
+            elsif meta.map_name.len > 0 and meta.map_name != world.map.name
+              match mapmod.load_map(arch, meta.map_name)
+              when .ok(mdata)
+                procedural_mode = false
+                active_map_name = meta.map_name
+                world = wld.from_map(mdata, meta.skill)
+              when .err(msg)
+                load_ready = false
+                mstate.set_banner("LOAD MAP ERR", 105)
+                puts("redoubt: load map error: #{msg}")
+              end
+            end
+          end
+          if load_ready
+            match menu.load_world_file(world, mstate.save_path)
+            when .ok(_)
+              am_state.active = false
+              mstate.open_mode(menu.AppMode.playing)
+              mstate.set_banner("GAME LOADED (#{world.map.name})", 105)
+            when .err(msg)
+              mstate.set_banner("LOAD FAILED", 105)
+              puts("redoubt: load error: #{msg}")
+            end
+          end
+        when .apply_resolution
+          if mstate.config.res_preset_idx < 0
+            pb_opt = hlwin.window_pixel_buffer(&win)
+            if pb_opt.width > 0 and pb_opt.height > 0
+              base_dims = rt.clamp_render_dimensions(pb_opt.width, pb_opt.height)
+            end
+            render_dims = menu.scaled_render_dims(base_dims, mstate.config.render_scale_pct)
+            _ = renderer.resize(render_dims.width, render_dims.height)
+            mstate.set_banner("RES: AUTO #{render_dims.width}X#{render_dims.height}", 90)
+          else
+            base_dims = rt.preset_dimensions(menu.preset_for_idx(mstate.config.res_preset_idx))
+            render_dims = menu.scaled_render_dims(base_dims, mstate.config.render_scale_pct)
+            _ = renderer.resize(render_dims.width, render_dims.height)
+            mstate.set_banner("RES: #{render_dims.width}X#{render_dims.height}", 90)
+          end
+        when .next_level
+          if procedural_mode
+            prev_player = world.player
+            proc_floor += 1
+            pg_res = pg.generate_procedural_map(arch, proc_seed, proc_floor)
+            active_map_name = pg_res.map.name
+            world = wld.from_map(pg_res.map, mstate.config.skill)
+            world.scale_boss_for_floor(proc_floor)
+            world.apply_player_carryover(prev_player)
+            am_state.active = false
+            mstate.open_mode(menu.AppMode.playing)
+            mstate.set_banner("FLOOR #{proc_floor} - BOSS: #{pg_res.boss_name}", 105)
+            _ = menu.save_world_file(world, mstate.save_path)
+            _ = menu.save_meta_file(menu.SaveMeta {
+              map_name: world.map.name,
+              procedural: true,
+              proc_seed: proc_seed,
+              proc_floor: proc_floor,
+              skill: mstate.config.skill
+            }, menu.save_meta_path(mstate.save_path))
+          else
+            prev_player = world.player
+            nxt = next_map_name(arch, world.map.name, world.player.secret_exit)
+            match mapmod.load_map(arch, nxt)
+            when .ok(mdata)
+              active_map_name = nxt
+              world = wld.from_map(mdata, mstate.config.skill)
+              world.apply_player_carryover(prev_player)
+              am_state.active = false
+              mstate.open_mode(menu.AppMode.playing)
+              mstate.set_banner("ENTERING #{world.map.name}", 90)
+              _ = menu.save_world_file(world, mstate.save_path)
+              _ = menu.save_meta_file(menu.SaveMeta {
+                map_name: world.map.name,
+                procedural: false,
+                proc_seed: proc_seed,
+                proc_floor: proc_floor,
+                skill: mstate.config.skill
+              }, menu.save_meta_path(mstate.save_path))
+            when .err(msg)
+              mstate.set_banner("NEXT MAP ERR", 105)
+              puts("redoubt: next map error: #{msg}")
+            end
+          end
+        when .quit
+          running = false
+        end
+      end
+      mstate.tick_banner()
+    else
+      # --- Playing Mode ---
+      if esc_edge
+        if hlwin.window_is_pointer_locked(&win)
+          _ = hlwin.window_set_pointer_lock(&win, false)
+        end
+        mstate.open_mode(menu.AppMode.paused)
+      else
+        if tab_edge
+          am_state.active = !am_state.active
+        end
+
+        # HUD style cycling (- / =) and Quicksave (F7) / Quickload (F9)
+        if key_just_pressed(cur_keys, prev_keys, winev.win_key_minus)
+          c = mstate.config
+          c.hud_mode = (c.hud_mode + 2) % 3
+          mstate.config = c
+          _ = menu.save_config_file(mstate.config, config_path)
+          mstate.set_banner("HUD: #{menu.hud_mode_label(c.hud_mode)}", 70)
+        elsif key_just_pressed(cur_keys, prev_keys, winev.win_key_equal)
+          c = mstate.config
+          c.hud_mode = (c.hud_mode + 1) % 3
+          mstate.config = c
+          _ = menu.save_config_file(mstate.config, config_path)
+          mstate.set_banner("HUD: #{menu.hud_mode_label(c.hud_mode)}", 70)
+        end
+
+        if key_just_pressed(cur_keys, prev_keys, winev.win_key_f7)
+          match menu.save_world_file(world, mstate.save_path)
+          when .ok(_)
+            _ = menu.save_meta_file(menu.SaveMeta {
+              map_name: world.map.name,
+              procedural: procedural_mode,
+              proc_seed: proc_seed,
+              proc_floor: proc_floor,
+              skill: mstate.config.skill
+            }, menu.save_meta_path(mstate.save_path))
+            mstate.set_banner("QUICKSAVED (#{world.map.name})", 90)
+          when .err(_)
+            mstate.set_banner("QUICKSAVE FAILED", 90)
+          end
+        elsif key_just_pressed(cur_keys, prev_keys, winev.win_key_f9)
+          meta_q = menu.load_save_meta(menu.save_meta_path(mstate.save_path))
+          q_ok = true
+          if meta_q != nil
+            mq: menu.SaveMeta = meta_q
+            if mq.procedural
+              procedural_mode = true
+              proc_seed = mq.proc_seed
+              proc_floor = mq.proc_floor
+              pg_q = pg.generate_procedural_map(arch, proc_seed, proc_floor)
+              active_map_name = pg_q.map.name
+              world = wld.from_map(pg_q.map, mq.skill)
+              world.scale_boss_for_floor(proc_floor)
+            elsif mq.map_name.len > 0 and mq.map_name != world.map.name
+              match mapmod.load_map(arch, mq.map_name)
+              when .ok(mdata)
+                procedural_mode = false
+                active_map_name = mq.map_name
+                world = wld.from_map(mdata, mq.skill)
+              when .err(_)
+                q_ok = false
+              end
+            end
+          end
+          if q_ok
+            match menu.load_world_file(world, mstate.save_path)
+            when .ok(_)
+              mstate.set_banner("QUICKLOADED (#{world.map.name})", 90)
+            when .err(_)
+              mstate.set_banner("NO SAVE FOUND", 90)
+            end
+          else
+            mstate.set_banner("QUICKLOAD FAILED", 90)
+          end
+        end
+
+        # Automap zoom controls while active
+        if am_state.active
+          if inp.scroll_y > 0
+            am_state.zoom = am_state.zoom * 1.15
+          elsif inp.scroll_y < 0
+            am_state.zoom = am_state.zoom / 1.15
+          end
+          if am_state.zoom < 0.2 am_state.zoom = 0.2 end
+          if am_state.zoom > 8.0 am_state.zoom = 8.0 end
+        end
+
+        # Auto-hide cursor & lock pointer whenever tabbed into active gameplay;
+        # restore normal cursor and unlock on automap or focus loss.
+        just_locked_mouse = false
+        focused_now = hlwin.window_is_focused(&win)
+        if am_state.active or !focused_now
+          if hlwin.window_is_pointer_locked(&win)
+            _ = hlwin.window_set_pointer_lock(&win, false)
+          end
+          hlwin.window_set_cursor(&win, winev.CursorShape.default)
+        else
+          hlwin.window_set_cursor(&win, winev.CursorShape.hidden)
+          if !hlwin.window_is_pointer_locked(&win)
+            if hlwin.window_set_pointer_lock(&win, true) and inp.mouse_pressed
+              just_locked_mouse = true
+            end
+          end
+        end
+
+        if hlwin.window_is_pointer_locked(&win)
+          pending_mouse_dx += inp.mouse_dx
+          pending_mouse_dy += inp.mouse_dy
+        end
+
+        if space_edge or key_just_pressed(cur_keys, prev_keys, winev.win_key_e)
+          pending_use = true
+        end
+        if gs.connected and (gpad.just_pressed(gs, gpad.btn_a) or gpad.just_pressed(gs, gpad.btn_x))
+          pending_use = true
+        end
+
+        # Weapon slots 1..7 and gamepad LB/RB cycling
+        if key_just_pressed(cur_keys, prev_keys, winev.win_key_1) pending_weapon = 1 end
+        if key_just_pressed(cur_keys, prev_keys, winev.win_key_2) pending_weapon = 2 end
+        if key_just_pressed(cur_keys, prev_keys, winev.win_key_3) pending_weapon = 3 end
+        if key_just_pressed(cur_keys, prev_keys, winev.win_key_4) pending_weapon = 4 end
+        if key_just_pressed(cur_keys, prev_keys, winev.win_key_5) pending_weapon = 5 end
+        if key_just_pressed(cur_keys, prev_keys, winev.win_key_6) pending_weapon = 6 end
+        if key_just_pressed(cur_keys, prev_keys, winev.win_key_7) pending_weapon = 7 end
+        if gs.connected
+          if gpad.just_pressed(gs, gpad.btn_lb)
+            pending_weapon = cycle_owned_weapon(world, -1)
+          elsif gpad.just_pressed(gs, gpad.btn_rb)
+            pending_weapon = cycle_owned_weapon(world, 1)
+          end
+        end
+
+        # Continuous held-key + gamepad movement/aim state
+        fwd: F32 = 0.0.to_f32
+        strafe: F32 = 0.0.to_f32
+        if hlwin.window_key_down(&win, winev.win_key_w) or hlwin.window_key_down(&win, winev.win_key_up)
+          fwd = fwd + 1.0.to_f32
+        end
+        if hlwin.window_key_down(&win, winev.win_key_s) or hlwin.window_key_down(&win, winev.win_key_down)
+          fwd = fwd - 1.0.to_f32
+        end
+        if hlwin.window_key_down(&win, winev.win_key_d)
+          strafe = strafe + 1.0.to_f32
+        end
+        if hlwin.window_key_down(&win, winev.win_key_a)
+          strafe = strafe - 1.0.to_f32
+        end
+
+        key_turn: I32 = 0
+        if hlwin.window_key_down(&win, winev.win_key_left)
+          key_turn += 42000000
+        end
+        if hlwin.window_key_down(&win, winev.win_key_right)
+          key_turn -= 42000000
+        end
+
+        run_held = inp.shift_down or hlwin.window_key_down(&win, winev.win_key_lshift) or hlwin.window_key_down(&win, winev.win_key_rshift)
+        fire_held = (inp.mouse_down and !just_locked_mouse) or inp.ctrl_down or hlwin.window_key_down(&win, winev.win_key_lctrl) or hlwin.window_key_down(&win, winev.win_key_rctrl)
+
+        gpad_turn: I32 = 0
+        gpad_pitch: I32 = 0
+        if gs.connected
+          fwd = fwd - gs.ly
+          strafe = strafe + gs.lx
+          gpad_turn = (-(gs.rx.to_f64) * 52000000.0 * mstate.config.mouse_sens.to_f64).to_i32
+          gpad_pitch = (-(gs.ry.to_f64) * 4.0 * mstate.config.mouse_sens.to_f64).to_i32
+          if gs.rt > 0.25.to_f32
+            fire_held = true
+          end
+          if gpad.is_down(gs, gpad.btn_ls)
+            run_held = true
+          end
+        end
+
+        # Fixed 35 Hz simulation accumulator
+        tic_accum += dt
+        tics_this_frame: I32 = 0
+        while tic_accum >= tic_dt_seconds and tics_this_frame < 4
+          tic_accum -= tic_dt_seconds
+          tics_this_frame += 1
+
+          cmd = wld.empty_input_cmd()
+          cmd.forward = fwd
+          cmd.strafe = strafe
+          cmd.run = run_held
+          cmd.fire = fire_held
+          cmd.turn_bam = key_turn + gpad_turn
+          cmd.pitch_delta = gpad_pitch
+
+          if pending_mouse_dx != 0
+            cmd.turn_bam -= (pending_mouse_dx.to_f64 * mstate.config.mouse_sens.to_f64 * 2600000.0).to_i32
+            pending_mouse_dx = 0
+          end
+          if pending_mouse_dy != 0
+            cmd.pitch_delta -= (pending_mouse_dy.to_f64 * mstate.config.mouse_sens.to_f64 * 0.45).to_i32
+            pending_mouse_dy = 0
+          end
+          if pending_use
+            cmd.use_pressed = true
+            pending_use = false
+          end
+          if pending_weapon > 0
+            cmd.weapon_select = pending_weapon
+            pending_weapon = 0
+          end
+
+          world.step_tic(cmd)
+          _ = audio.play_world_events(world)
+          mstate.tick_banner()
+
+          if world.player.exited_level
+            if hlwin.window_is_pointer_locked(&win)
+              _ = hlwin.window_set_pointer_lock(&win, false)
+            end
+            mstate.open_mode(menu.AppMode.intermission)
+            break
+          elsif world.player.dead
+            if hlwin.window_is_pointer_locked(&win)
+              _ = hlwin.window_set_pointer_lock(&win, false)
+            end
+            mstate.open_mode(menu.AppMode.dead_screen)
+            break
+          end
+        end
+      end
+    end
+
+    # Pump spatial DMX audio sink
+    audio_frames = (dt * 48000.0).to_usize
+    if audio_frames < 256 audio_frames = 256 end
+    if audio_frames > 4096 audio_frames = 4096 end
+    _ = audio.pump(audio_frames)
+
+    # Render world + optional automap + menu overlay into SoftwareRenderer ARGB8888 framebuffer
+    if mstate.mode != menu.AppMode.title and mstate.mode != menu.AppMode.intermission
+      cam = menu.build_camera_view(world, renderer.height)
+      sprites = menu.build_sprite_items(world, arch)
+      hud = menu.build_hud_view(world, arch, mstate.config, measured_fps, frame_ms_x10, mstate.banner_msg)
+      _ = renderer.render_frame(arch, world.map, trig, cam, sprites, hud)
+
+      if mstate.mode == menu.AppMode.playing and am_state.active
+        fa_opt = renderer.fb_argb
+        if fa_opt != nil
+          fa: Ptr[U32] = fa_opt
+          am.render_automap(fa, renderer.width, renderer.height, world.map, trig, world.player.x, world.player.y, world.player.angle, am_state)
+        end
+      end
+    end
+
+    if mstate.mode != menu.AppMode.playing
+      fa_opt = renderer.fb_argb
+      if fa_opt != nil
+        fa: Ptr[U32] = fa_opt
+        mstate.render_overlay(fa, renderer.width, renderer.height, arch, world)
+      end
+    end
+
+    # Present to hlwin pixel buffer
+    pb = hlwin.window_pixel_buffer(&win)
+    pb_px = pb.pixels
+    if pb_px != nil and pb.width > 0 and pb.height > 0
+      dst: Ptr[U32] = pb_px
+      renderer.present_to_buffer(dst, pb.width, pb.height)
+      _ = hlwin.window_present(&win)
+    end
+
+    prev_keys = cur_keys
+
+    # Update rolling FPS and frame-time readout
+    frame_ms = (oclk.osmium_clock_now_seconds() - frame_start) * 1000.0
+    frame_ms_x10 = (frame_ms * 10.0 + 0.5).to_i32
+    fps_frames += 1
+    fps_timer += dt
+    if fps_timer >= 0.5
+      measured_fps = (fps_frames.to_f64 / fps_timer + 0.5).to_i32
+      fps_frames = 0
+      fps_timer = 0.0
+    end
+  end
+
+  _ = menu.save_config_file(mstate.config, config_path)
+  if hlwin.window_is_pointer_locked(&win)
+    _ = hlwin.window_set_pointer_lock(&win, false)
+  end
+  audio.close()
+  renderer.destroy()
+  gm.close()
+  hlwin.window_close(&win)
+  0
+end

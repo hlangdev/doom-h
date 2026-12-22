@@ -1,0 +1,10 @@
+build/
+.local-wads/
+*.wad
+*.WAD
+*.ppm
+*.png
+*.rds
+*.o
+*.obj
+redoubt_shot_*.png

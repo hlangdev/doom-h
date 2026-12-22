@@ -1,0 +1,685 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Headless pixel-readback tests for the dynamic-resolution 4K Hor+ software
+# renderer, visplanes, sprite occlusion, PLAYPAL palettes, HUD, PNG export,
+# and vector automap.
+
+import "std/test" as test
+import "osmium/hal_clock" as oclk
+import "osmium/hal_mem" as omem
+import "osmium/png_codec" as opng
+import "fixed" as fx
+import "wad" as wad
+import "map" as mapmod
+import "demo_wad" as dw
+import "render_types" as rt
+import "render" as rnd
+import "automap" as am
+
+extern "C" def test_remove_file(path: Ptr[U8]) -> I32 = "remove"
+
+def count_unique_colors_sampled(r: rnd.SoftwareRenderer, step_x: I32, step_y: I32) -> I32
+  seen = Array[U32].new()
+  y: I32 = 0
+  while y < r.height
+    x: I32 = 0
+    while x < r.width
+      c = r.pixel_argb(x, y) & 0x00FFFFFF
+      found = false
+      i: Usize = 0
+      while i < seen.len
+        if seen[i] == c
+          found = true
+          break
+        end
+        i += 1
+      end
+      if !found
+        seen.push(c)
+        if seen.len >= 64
+          return seen.len.to_i32
+        end
+      end
+      x += step_x
+    end
+    y += step_y
+  end
+  seen.len.to_i32
+end
+
+def test_resolution_presets_and_parsing() -> Void
+  d320 = rt.preset_dimensions(rt.ResolutionPreset.r320x200)
+  test.assert_eq_i64(d320.width.to_i64, 320, "r320x200 width")
+  test.assert_eq_i64(d320.height.to_i64, 200, "r320x200 height")
+
+  d1080 = rt.preset_dimensions(rt.ResolutionPreset.r1080p)
+  test.assert_eq_i64(d1080.width.to_i64, 1920, "r1080p width")
+  test.assert_eq_i64(d1080.height.to_i64, 1080, "r1080p height")
+
+  d4k = rt.preset_dimensions(rt.ResolutionPreset.r2160p)
+  test.assert_eq_i64(d4k.width.to_i64, 3840, "r2160p width")
+  test.assert_eq_i64(d4k.height.to_i64, 2160, "r2160p height")
+
+  p4k = rt.parse_resolution_preset("4K")
+  test.assert(p4k != nil, "parse 4K succeeds")
+  if p4k != nil
+    test.assert_eq_i64(p4k.width.to_i64, 3840, "4K width == 3840")
+    test.assert_eq_i64(p4k.height.to_i64, 2160, "4K height == 2160")
+  end
+
+  p1440 = rt.parse_resolution_preset("1440p")
+  test.assert(p1440 != nil, "parse 1440p succeeds")
+  if p1440 != nil
+    test.assert_eq_i64(p1440.width.to_i64, 2560, "1440p width")
+    test.assert_eq_i64(p1440.height.to_i64, 1440, "1440p height")
+  end
+
+  pcustom = rt.parse_resolution_preset("800x600")
+  test.assert(pcustom != nil, "parse WxH succeeds")
+  if pcustom != nil
+    test.assert_eq_i64(pcustom.width.to_i64, 800, "custom width")
+    test.assert_eq_i64(pcustom.height.to_i64, 600, "custom height")
+  end
+
+  pclamped = rt.parse_resolution_preset("7680x4320")
+  test.assert(pclamped != nil, "parse oversized WxH clamps")
+  if pclamped != nil
+    test.assert_eq_i64(pclamped.width.to_i64, 3840, "clamped max width")
+    test.assert_eq_i64(pclamped.height.to_i64, 2160, "clamped max height")
+  end
+
+  pmin = rt.parse_resolution_preset("64x32")
+  test.assert(pmin != nil, "parse tiny WxH clamps")
+  if pmin != nil
+    test.assert_eq_i64(pmin.width.to_i64, 160, "clamped min width")
+    test.assert_eq_i64(pmin.height.to_i64, 100, "clamped min height")
+  end
+
+  test.assert(rt.parse_resolution_preset("") == nil, "empty preset returns nil")
+  test.assert(rt.parse_resolution_preset("notares") == nil, "garbage preset returns nil")
+  test.assert(rt.parse_resolution_preset("0x200") == nil, "zero width preset returns nil")
+end
+
+def test_multi_resolution_render_320p_to_4k() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      trig = fx.FineTrigTables.new()
+      cam = rt.default_camera_view(fx.fixed_from_i32(96), fx.fixed_from_i32(0), fx.fixed_from_i32(41), 0)
+      sprites = Array[rt.SpriteRenderItem].new()
+      med_lump = arch.find_sprite_lump("MEDIA0")
+      sprites.push(rt.make_sprite_item(fx.fixed_from_i32(160), fx.fixed_from_i32(-48), fx.fixed_from_i32(0), med_lump, 192))
+
+      hud = rt.default_hud_view()
+      hud.weapon_lump = arch.find_sprite_lump("PISGA0")
+      hud.has_blue_key = true
+      hud.message = "E1M1 DEMO"
+      hud.show_perf = true
+      hud.fps = 60
+      hud.frame_ms_x10 = 166
+
+      r = rnd.SoftwareRenderer.new(320, 200)
+      widths: StaticArray[I32, 4] = [320, 1920, 2560, 3840]
+      heights: StaticArray[I32, 4] = [200, 1080, 1440, 2160]
+
+      idx: Usize = 0
+      while idx < 4
+        w = widths[idx]
+        h = heights[idx]
+        test.assert(r.resize(w, h), "resize succeeds")
+        test.assert_eq_i64(r.width.to_i64, w.to_i64, "renderer width matches")
+        test.assert_eq_i64(r.height.to_i64, h.to_i64, "renderer height matches")
+
+        t0 = oclk.osmium_clock_now_ns()
+        st = r.render_frame(arch, m, trig, cam, sprites, hud)
+        t1 = oclk.osmium_clock_now_ns()
+        elapsed_ms = (t1 - t0).to_f64 / 1000000.0
+        _ = elapsed_ms
+
+        test.assert(st.subsectors_visited >= 1, "visited at least 1 subsector")
+        test.assert(st.segs_drawn >= 1, "drew at least 1 seg")
+        test.assert(st.visplanes_drawn >= 1, "drew at least 1 visplane")
+        test.assert(st.sprites_drawn >= 1, "drew visible medikit sprite")
+
+        step = w / 80
+        if step < 1 step = 1 end
+        uniq = count_unique_colors_sampled(r, step, step)
+        test.assert(uniq >= 8, "frame has >= 8 unique RGB colors")
+        idx += 1
+      end
+
+      r.destroy()
+      r.destroy()
+    end
+  end
+end
+
+def test_courtyard_sky_walls_and_floor_lighting() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      trig = fx.FineTrigTables.new()
+      # Stand in Sector 2 courtyard (x=440, y=0, z=41) facing East toward step & open sky
+      cam = rt.default_camera_view(fx.fixed_from_i32(440), fx.fixed_from_i32(0), fx.fixed_from_i32(41), 0)
+      sprites = Array[rt.SpriteRenderItem].new()
+      hud = rt.default_hud_view()
+      hud.hud_mode = rt.hud_mode_none
+
+      r = rnd.SoftwareRenderer.new(640, 400)
+      st = r.render_frame(arch, m, trig, cam, sprites, hud)
+      test.assert(st.visplanes_drawn >= 2, "courtyard renders sky + floor visplanes")
+
+      # Check upper rows contain dusk sky blue pixels (B > R)
+      blue_sky_px: I32 = 0
+      y: I32 = 4
+      while y < 60
+        x: I32 = 80
+        while x < 560
+          c = r.pixel_argb(x, y)
+          cr = ((c >> 16) & 0xFF).to_i32
+          cb = (c & 0xFF).to_i32
+          if cb > cr + 15
+            blue_sky_px += 1
+          end
+          x += 8
+        end
+        y += 4
+      end
+      test.assert(blue_sky_px > 50, "sky blue pixels appear in upper rows of courtyard")
+
+      # Check wall region near horizon has non-black multi-shade pixels
+      wall_non_black: I32 = 0
+      wx: I32 = 120
+      while wx < 520
+        c = r.pixel_argb(wx, 200)
+        if (c & 0x00FFFFFF) != 0
+          wall_non_black += 1
+        end
+        wx += 4
+      end
+      test.assert(wall_non_black >= 80, "wall textures populate center horizon band")
+
+      # Check floor distance lighting: near floor (y=380) is brighter on average than far floor (y=235)
+      near_lum: I64 = 0
+      far_lum: I64 = 0
+      samples: I64 = 0
+      fx_col: I32 = 160
+      while fx_col < 480
+        cn = r.pixel_argb(fx_col, 380)
+        cf = r.pixel_argb(fx_col, 235)
+        near_lum += ((cn >> 16) & 0xFF).to_i64 + ((cn >> 8) & 0xFF).to_i64 + (cn & 0xFF).to_i64
+        far_lum += ((cf >> 16) & 0xFF).to_i64 + ((cf >> 8) & 0xFF).to_i64 + (cf & 0xFF).to_i64
+        samples += 1
+        fx_col += 4
+      end
+      test.assert(near_lum > far_lum, "closer floor flat pixels are brighter than distant floor pixels")
+
+      r.destroy()
+    end
+  end
+end
+
+def test_sprite_wall_occlusion() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      trig = fx.FineTrigTables.new()
+      cam = rt.default_camera_view(fx.fixed_from_i32(96), fx.fixed_from_i32(0), fx.fixed_from_i32(41), 0)
+      hud = rt.default_hud_view()
+      hud.hud_mode = rt.hud_mode_none
+
+      r_base = rnd.SoftwareRenderer.new(320, 200)
+      r_test = rnd.SoftwareRenderer.new(320, 200)
+
+      empty_sprites = Array[rt.SpriteRenderItem].new()
+      _ = r_base.render_frame(arch, m, trig, cam, empty_sprites, hud)
+
+      troo_lump = arch.find_sprite_lump("TROOA0")
+      test.assert(troo_lump >= 0, "TROOA0 sprite lump exists")
+
+      # Case 1: Sprites behind solid 1-sided wall (x=420, y=140) and behind closed door (x=544, y=0)
+      occluded_sprites = Array[rt.SpriteRenderItem].new()
+      occluded_sprites.push(rt.make_sprite_item(fx.fixed_from_i32(420), fx.fixed_from_i32(140), fx.fixed_from_i32(0), troo_lump, 224))
+      occluded_sprites.push(rt.make_sprite_item(fx.fixed_from_i32(544), fx.fixed_from_i32(0), fx.fixed_from_i32(0), troo_lump, 224))
+      st_occ = r_test.render_frame(arch, m, trig, cam, occluded_sprites, hud)
+
+      diff_occ: I32 = 0
+      y: I32 = 0
+      while y < 200
+        x: I32 = 0
+        while x < 320
+          if r_base.pixel_argb(x, y) != r_test.pixel_argb(x, y)
+            diff_occ += 1
+          end
+          x += 1
+        end
+        y += 1
+      end
+      test.assert_eq_i64(diff_occ.to_i64, 0, "sprites behind solid wall and closed door write 0 pixels")
+      test.assert_eq_i64(st_occ.sprites_drawn.to_i64, 0, "occluded sprites count as 0 drawn")
+
+      # Case 2: Sprite directly in front of camera inside Sector 0 (x=192, y=0)
+      vis_sprites = Array[rt.SpriteRenderItem].new()
+      vis_sprites.push(rt.make_sprite_item(fx.fixed_from_i32(192), fx.fixed_from_i32(0), fx.fixed_from_i32(0), troo_lump, 224))
+      st_vis = r_test.render_frame(arch, m, trig, cam, vis_sprites, hud)
+
+      diff_vis: I32 = 0
+      y = 0
+      while y < 200
+        x: I32 = 0
+        while x < 320
+          if r_base.pixel_argb(x, y) != r_test.pixel_argb(x, y)
+            diff_vis += 1
+          end
+          x += 1
+        end
+        y += 1
+      end
+      test.assert(diff_vis > 200, "visible sprite in front of camera writes >200 pixels")
+      test.assert_eq_i64(st_vis.sprites_drawn.to_i64, 1, "visible sprite counts as 1 drawn")
+
+      r_base.destroy()
+      r_test.destroy()
+    end
+  end
+end
+
+def test_door_closed_vs_open_and_pain_palette() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      trig = fx.FineTrigTables.new()
+      cam = rt.default_camera_view(fx.fixed_from_i32(96), fx.fixed_from_i32(0), fx.fixed_from_i32(41), 0)
+      sprites = Array[rt.SpriteRenderItem].new()
+      hud = rt.default_hud_view()
+      hud.hud_mode = rt.hud_mode_none
+
+      r_closed = rnd.SoftwareRenderer.new(640, 400)
+      r_open = rnd.SoftwareRenderer.new(640, 400)
+      _ = r_closed.render_frame(arch, m, trig, cam, sprites, hud)
+
+      # Open door sector 1 ceiling from 0 to 124
+      m.sectors[1].ceil_h = fx.fixed_from_i32(124)
+      _ = r_open.render_frame(arch, m, trig, cam, sprites, hud)
+
+      center_diff: I32 = 0
+      y: I32 = 100
+      while y < 300
+        x: I32 = 220
+        while x < 420
+          if r_closed.pixel_argb(x, y) != r_open.pixel_argb(x, y)
+            center_diff += 1
+          end
+          x += 1
+        end
+        y += 1
+      end
+      test.assert(center_diff > 1000, "opening door changes center viewport pixels significantly")
+
+      # PLAYPAL pain palette (palette_idx = 4) shifts average red channel significantly higher than 0
+      red_sum_0: I64 = 0
+      y = 0
+      while y < 400
+        x: I32 = 0
+        while x < 640
+          red_sum_0 += ((r_open.pixel_argb(x, y) >> 16) & 0xFF).to_i64
+          x += 4
+        end
+        y += 4
+      end
+
+      cam_pain = cam
+      cam_pain.palette_idx = 4
+      _ = r_open.render_frame(arch, m, trig, cam_pain, sprites, hud)
+
+      red_sum_4: I64 = 0
+      y = 0
+      while y < 400
+        x: I32 = 0
+        while x < 640
+          red_sum_4 += ((r_open.pixel_argb(x, y) >> 16) & 0xFF).to_i64
+          x += 4
+        end
+        y += 4
+      end
+      test.assert(red_sum_4 > red_sum_0 + 400000, "pain palette 4 shifts average red channel significantly higher")
+
+      r_closed.destroy()
+      r_open.destroy()
+    end
+  end
+end
+
+def test_automap_present_and_png_roundtrip() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      trig = fx.FineTrigTables.new()
+
+      # 1. Automap overlay at 1920x1080
+      r1080 = rnd.SoftwareRenderer.new(1920, 1080)
+      st_am = am.AutomapState {
+        active: true,
+        follow: true,
+        zoom: 1.0,
+        pan_x: 0.0,
+        pan_y: 0.0,
+        reveal_all: false
+      }
+      fa_opt = r1080.fb_argb
+      test.assert(fa_opt != nil, "1080p fb_argb allocated")
+      if fa_opt != nil
+        fa: Ptr[U32] = fa_opt
+        am.render_automap(fa, r1080.width, r1080.height, m, trig, fx.fixed_from_i32(96), fx.fixed_from_i32(0), 0, st_am)
+      end
+
+      wall_px: I32 = 0
+      arrow_px: I32 = 0
+      y: I32 = 0
+      while y < 1080
+        x: I32 = 0
+        while x < 1920
+          c = r1080.pixel_argb(x, y)
+          if c == am.am_color_wall
+            wall_px += 1
+          elsif c == am.am_color_player_shaft or c == am.am_color_player_tip
+            arrow_px += 1
+          end
+          x += 1
+        end
+        y += 1
+      end
+      test.assert(wall_px > 500, "automap draws visible solid wall lines at 1080p")
+      test.assert(arrow_px > 20, "automap draws visible player heading arrow at 1080p")
+      r1080.destroy()
+
+      # 2. Compact HUD, present_to_buffer (exact + scaled), and PNG save/decode round-trip
+      r = rnd.SoftwareRenderer.new(320, 200)
+      cam = rt.default_camera_view(fx.fixed_from_i32(96), fx.fixed_from_i32(0), fx.fixed_from_i32(41), 0)
+      sprites = Array[rt.SpriteRenderItem].new()
+      hud = rt.default_hud_view()
+      hud.hud_mode = rt.hud_mode_compact
+      hud.weapon_lump = arch.find_sprite_lump("PISGA0")
+      hud.has_blue_key = true
+      hud.has_yellow_key = true
+      hud.has_red_key = true
+      hud.show_perf = true
+      hud.fps = 120
+      hud.frame_ms_x10 = 83
+      _ = r.render_frame(arch, m, trig, cam, sprites, hud)
+
+      # Test present_to_buffer exact 1:1 and scaled
+      dst_same_opt = omem.osm_mem_calloc(320 * 200, 4)
+      dst_scaled_opt = omem.osm_mem_calloc(640 * 400, 4)
+      test.assert(dst_same_opt != nil and dst_scaled_opt != nil, "present buffers allocated")
+      if dst_same_opt != nil and dst_scaled_opt != nil
+        dst_same = bitcast[Ptr[U32]](dst_same_opt)
+        dst_scaled = bitcast[Ptr[U32]](dst_scaled_opt)
+        r.present_to_buffer(dst_same, 320, 200)
+        r.present_to_buffer(dst_scaled, 640, 400)
+        test.assert_eq_u64(dst_same[100 * 320 + 160].to_u64, r.pixel_argb(160, 100).to_u64, "1:1 present copies exact pixel")
+        test.assert_eq_u64(dst_scaled[200 * 640 + 320].to_u64, r.pixel_argb(160, 100).to_u64, "2x present scales pixel cleanly")
+        omem.osm_mem_free(dst_same_opt)
+        omem.osm_mem_free(dst_scaled_opt)
+      end
+
+      # PNG save + signature verify + decode round-trip + cleanup
+      png_path = "/tmp/redoubt_render_roundtrip.png"
+      test.assert(r.save_png(png_path), "save_png succeeds")
+
+      raw_ptr: Ptr[U8]? = nil
+      raw_len: Usize = 0
+      test.assert_eq_i64(opng.osmium_h_read_file_bytes(png_path.cstr, &raw_ptr, &raw_len).to_i64, 1, "read saved PNG bytes")
+      test.assert(raw_ptr != nil and raw_len > 64, "saved PNG non-empty")
+      if raw_ptr != nil
+        rb: Ptr[U8] = raw_ptr
+        test.assert_eq_i64(rb[0].to_i64, 0x89, "PNG magic byte 0")
+        test.assert_eq_i64(rb[1].to_i64, 0x50, "PNG magic byte 1 P")
+        test.assert_eq_i64(rb[2].to_i64, 0x4E, "PNG magic byte 2 N")
+        test.assert_eq_i64(rb[3].to_i64, 0x47, "PNG magic byte 3 G")
+        test.assert_eq_i64(rb[4].to_i64, 0x0D, "PNG magic byte 4")
+        test.assert_eq_i64(rb[5].to_i64, 0x0A, "PNG magic byte 5")
+        test.assert_eq_i64(rb[6].to_i64, 0x1A, "PNG magic byte 6")
+        test.assert_eq_i64(rb[7].to_i64, 0x0A, "PNG magic byte 7")
+        opng.osmium_h_png_free(raw_ptr)
+      end
+
+      dec_w: U32 = 0
+      dec_h: U32 = 0
+      dec_rgba: Ptr[U8]? = nil
+      test.assert_eq_i64(opng.osmium_h_png_load_file(png_path.cstr, &dec_w, &dec_h, &dec_rgba).to_i64, 1, "PNG decode round-trip succeeds")
+      test.assert_eq_u64(dec_w.to_u64, 320, "decoded PNG width == 320")
+      test.assert_eq_u64(dec_h.to_u64, 200, "decoded PNG height == 200")
+      if dec_rgba != nil
+        dr: Ptr[U8] = dec_rgba
+        ref_px = r.pixel_argb(160, 100)
+        off = (100 * 320 + 160).to_usize * 4
+        test.assert_eq_i64(dr[off + 0].to_i64, ((ref_px >> 16) & 0xFF).to_i64, "PNG center pixel R matches")
+        test.assert_eq_i64(dr[off + 1].to_i64, ((ref_px >> 8) & 0xFF).to_i64, "PNG center pixel G matches")
+        test.assert_eq_i64(dr[off + 2].to_i64, (ref_px & 0xFF).to_i64, "PNG center pixel B matches")
+        opng.osmium_h_png_free(dec_rgba)
+      end
+      _ = test_remove_file(png_path.cstr)
+
+      # PPM export smoke test + cleanup
+      ppm_path = "/tmp/redoubt_render_roundtrip.ppm"
+      test.assert(r.save_ppm(ppm_path), "save_ppm succeeds")
+      _ = test_remove_file(ppm_path.cstr)
+
+      r.destroy()
+    end
+  end
+end
+
+def test_zero_node_map_and_invulnerability_colormap() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      trig = fx.FineTrigTables.new()
+      cam = rt.default_camera_view(fx.fixed_from_i32(96), fx.fixed_from_i32(0), fx.fixed_from_i32(41), 0)
+      sprites = Array[rt.SpriteRenderItem].new()
+      hud = rt.default_hud_view()
+      hud.hud_mode = rt.hud_mode_none
+
+      # Test 0-node single-subsector fallback cleanly
+      m.nodes = Array[mapmod.BspNode].new()
+      r = rnd.SoftwareRenderer.new(320, 200)
+      st = r.render_frame(arch, m, trig, cam, sprites, hud)
+      test.assert_eq_i64(st.subsectors_visited.to_i64, 1, "0-node map visits single subsector 0")
+      test.assert(st.segs_drawn >= 1, "0-node map draws segs")
+      test.assert(count_unique_colors_sampled(r, 4, 4) >= 6, "0-node map renders non-blank scene")
+
+      # Test invulnerability fixed_colormap = 32 produces inverted grayscale output
+      cam_inv = cam
+      cam_inv.fixed_colormap = 32
+      _ = r.render_frame(arch, m, trig, cam_inv, sprites, hud)
+      gray_ok: I32 = 0
+      y: I32 = 20
+      while y < 180
+        x: I32 = 40
+        while x < 280
+          c = r.pixel_argb(x, y)
+          cr = ((c >> 16) & 0xFF).to_i32
+          cg = ((c >> 8) & 0xFF).to_i32
+          cb = (c & 0xFF).to_i32
+          drg = cr - cg
+          if drg < 0 drg = -drg end
+          dgb = cg - cb
+          if dgb < 0 dgb = -dgb end
+          if drg <= 8 and dgb <= 8
+            gray_ok += 1
+          end
+          x += 8
+        end
+        y += 8
+      end
+      test.assert(gray_ok >= 500, "invulnerability fixed_colormap 32 renders near-grayscale frame")
+
+      # Extreme pitch_px, out-of-bounds palette_idx/fixed_colormap, and camera on vertex
+      cam_ext = cam
+      cam_ext.x = m.vertices[0].x
+      cam_ext.y = m.vertices[0].y
+      cam_ext.pitch_px = 999999
+      cam_ext.palette_idx = 99
+      cam_ext.fixed_colormap = 99
+      _ = r.render_frame(arch, m, trig, cam_ext, sprites, hud)
+      cam_ext.pitch_px = -999999
+      cam_ext.palette_idx = -5
+      cam_ext.fixed_colormap = -99
+      _ = r.render_frame(arch, m, trig, cam_ext, sprites, hud)
+
+      # Verify classic STBAR top row at 1920x1080 has no pink seam (PLAYPAL[20])
+      test.assert(r.resize(1920, 1080), "resize to 1080p succeeds")
+      hud_cls = rt.default_hud_view()
+      hud_cls.hud_mode = rt.hud_mode_classic
+      _ = r.render_frame(arch, m, trig, cam, sprites, hud_cls)
+      pink_seam: I32 = 0
+      sx: I32 = 0
+      while sx < 1920
+        c = r.pixel_argb(sx, r.view_h)
+        if c == 0xFFE78F8F
+          pink_seam += 1
+        end
+        sx += 4
+      end
+      test.assert_eq_i64(pink_seam.to_i64, 0, "zero pink seam pixels along STBAR top edge")
+      r.destroy()
+    end
+  end
+end
+
+def test_psprite_muzzle_flash_barrel_alignment() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    # Build a synthetic PWAD with negative-offset PSprite weapon (y=82..178) and
+    # muzzle flash (y=69..99) matching standard WAD/Freedoom 320x200 PSprite coords.
+    w_px = dw.make_solid_canvas(82, 96, 16)
+    w_op = dw.make_solid_canvas(82, 96, 1)
+    f_px = dw.make_solid_canvas(32, 30, 160)
+    f_op = dw.make_solid_canvas(32, 30, 1)
+    lumps = Array[dw.LumpEntry].new()
+    lumps.push(dw.LumpEntry { name: "TESTW0", data: dw.encode_patch(82, 96, -125, -82, w_px, w_op) })
+    lumps.push(dw.LumpEntry { name: "TESTF0", data: dw.encode_patch(32, 30, -144, -69, f_px, f_op) })
+    pwad_bytes = dw.assemble_wad("PWAD", lumps)
+    match arch.merge_pwad_bytes(pwad_bytes)
+    when .err(emsg)
+      test.fail("pwad merge failed: #{emsg}")
+      return
+    when .ok(_)
+    end
+
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      trig = fx.FineTrigTables.new()
+      cam = rt.default_camera_view(fx.fixed_from_i32(96), fx.fixed_from_i32(0), fx.fixed_from_i32(41), 0)
+      sprites = Array[rt.SpriteRenderItem].new()
+      hud_no_flash = rt.default_hud_view()
+      hud_no_flash.weapon_lump = arch.find_lump("TESTW0")
+      hud_no_flash.flash_lump = -1
+
+      hud_flash = hud_no_flash
+      hud_flash.flash_lump = arch.find_lump("TESTF0")
+
+      r_base = rnd.SoftwareRenderer.new(640, 400)
+      r_fire = rnd.SoftwareRenderer.new(640, 400)
+      _ = r_base.render_frame(arch, m, trig, cam, sprites, hud_no_flash)
+      _ = r_fire.render_frame(arch, m, trig, cam, sprites, hud_flash)
+
+      # At 640x400 with classic STBAR (view_h=336, scale=2.0), flash y=69..99 maps to screen y=138..198
+      barrel_flash_px: I32 = 0
+      y: I32 = 138
+      while y < 198
+        x: I32 = 288
+        while x < 352
+          if r_fire.pixel_idx(x, y) == 160
+            barrel_flash_px += 1
+          end
+          x += 2
+        end
+        y += 2
+      end
+      test.assert(barrel_flash_px > 200, "muzzle flash renders directly at the gun barrel (upper-center y=138..198)")
+
+      # Bottom edge above STBAR (y=290..334) must have zero muzzle-flash pixels (index 160)
+      bottom_flash_px: I32 = 0
+      y = 290
+      while y < 334
+        x: I32 = 288
+        while x < 352
+          if r_fire.pixel_idx(x, y) == 160
+            bottom_flash_px += 1
+          end
+          x += 2
+        end
+        y += 2
+      end
+      test.assert_eq_i64(bottom_flash_px.to_i64, 0, "muzzle flash does not render down at the bottom of the screen")
+
+      r_base.destroy()
+      r_fire.destroy()
+    end
+  end
+end

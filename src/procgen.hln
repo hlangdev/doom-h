@@ -1,0 +1,1352 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Deterministic procedural convex-sector BSP level generator
+# and escalating boss campaign builder.
+
+import "std/math" as math
+import "fixed" as fx
+import "wad" as wad
+import "map" as mapmod
+
+const thing_type_boss_base: I32 = 9001
+
+struct ProcGenResult
+  map: mapmod.MapData
+  boss_name: String
+  boss_hp: I32
+  boss_tier: I32
+  room_count: I32
+  seed: U64
+  floor_num: I32
+end
+
+struct ThemePalette
+  wall: String
+  accent: String
+  floor: String
+  ceil: String
+end
+
+struct WingSpec
+  present: Bool
+  x0: I32
+  x1: I32
+  px0: I32
+  px1: I32
+  outer_y: I32
+  floor_h: I32
+  ceil_h: I32
+  light: I32
+  special: I32
+  theme_idx: I32
+  sector_idx: I32
+  subsector_idx: I32
+  portal_ld: I32
+end
+
+struct SlabSpec
+  is_door: Bool
+  is_spawn: Bool
+  is_boss_arena: Bool
+  x0: I32
+  x1: I32
+  y0: I32
+  y1: I32
+  floor_h: I32
+  ceil_h: I32
+  light: I32
+  special: I32
+  is_sky: Bool
+  theme_idx: I32
+  sector_idx: I32
+  subsector_idx: I32
+  north: WingSpec
+  south: WingSpec
+end
+
+struct SeamPortal
+  py0: I32
+  py1: I32
+  ld_idx: I32
+  west_dir: I32
+  east_dir: I32
+end
+
+struct BspRef
+  child_id: U16
+  top: I32
+  bottom: I32
+  left: I32
+  right: I32
+end
+
+struct PlacedPoint
+  x: I32
+  y: I32
+end
+
+class ProcRng
+  state: U64
+
+  def initialize(seed: U64, floor_num: I32)
+    s = seed ^ (floor_num.to_u64 * 0x9E3779B97F4A7C15) ^ 0xBF58476D1CE4E5B9
+    if s == 0
+      s = 0x94D049BB133111EB
+    end
+    @state = s
+    _ = self.next_u64()
+    _ = self.next_u64()
+  end
+
+  def next_u64() -> U64
+    x = @state
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    @state = x
+    x * 0x2545F4914F6CDD1D
+  end
+
+  def range_i32(lo: I32, hi: I32) -> I32
+    if hi <= lo
+      return lo
+    end
+    span = (hi - lo + 1).to_u64
+    lo + ((self.next_u64() >> 16) % span).to_i32
+  end
+
+  def chance(pct: I32) -> Bool
+    self.range_i32(0, 99) < pct
+  end
+end
+
+def empty_wing() -> WingSpec
+  WingSpec {
+    present: false,
+    x0: 0,
+    x1: 0,
+    px0: 0,
+    px1: 0,
+    outer_y: 0,
+    floor_h: 0,
+    ceil_h: 128,
+    light: 176,
+    special: 0,
+    theme_idx: 0,
+    sector_idx: -1,
+    subsector_idx: -1,
+    portal_ld: -1
+  }
+end
+
+def resolve_texture(arch: wad.WadArchive, cands: Array[String], fallback: String) -> String
+  i: Usize = 0
+  while i < cands.len
+    if arch.find_texture(cands[i]) >= 0
+      return cands[i]
+    end
+    i += 1
+  end
+  if fallback.len > 0 and arch.find_texture(fallback) >= 0
+    return fallback
+  end
+  if arch.textures.len > 0
+    return arch.textures[0].name
+  end
+  fallback
+end
+
+def resolve_flat(arch: wad.WadArchive, cands: Array[String], fallback: String) -> String
+  i: Usize = 0
+  while i < cands.len
+    if arch.find_flat(cands[i]) >= 0
+      return cands[i]
+    end
+    i += 1
+  end
+  if fallback.len > 0 and arch.find_flat(fallback) >= 0
+    return fallback
+  end
+  if arch.flats.len > 0
+    return arch.flats[0].name
+  end
+  fallback
+end
+
+def seg_angle_bam(x1: I32, y1: I32, x2: I32, y2: I32) -> fx.Bam
+  dx = x2 - x1
+  dy = y2 - y1
+  if dx > 0 and dy == 0 return 0x00000000 end
+  if dx == 0 and dy > 0 return 0x40000000 end
+  if dx < 0 and dy == 0 return 0x80000000 end
+  if dx == 0 and dy < 0 return 0xC0000000 end
+  rad = math.atan2_f64(dy.to_f64, dx.to_f64)
+  if rad < 0.0 rad += math.tau end
+  ((rad / math.tau) * 65536.0 + 0.5).to_u32 << 16
+end
+
+class ProcMapBuilder
+  arch: wad.WadArchive
+  vertices: Array[mapmod.Vertex]
+  vx_i32: Array[I32]
+  vy_i32: Array[I32]
+  sectors: Array[mapmod.Sector]
+  sidedefs: Array[mapmod.Sidedef]
+  linedefs: Array[mapmod.Linedef]
+  segs: Array[mapmod.Seg]
+  subsectors: Array[mapmod.Subsector]
+  nodes: Array[mapmod.BspNode]
+  things: Array[mapmod.ThingDef]
+
+  def initialize(@arch: wad.WadArchive)
+    @vertices = Array[mapmod.Vertex].new()
+    @vx_i32 = Array[I32].new()
+    @vy_i32 = Array[I32].new()
+    @sectors = Array[mapmod.Sector].new()
+    @sidedefs = Array[mapmod.Sidedef].new()
+    @linedefs = Array[mapmod.Linedef].new()
+    @segs = Array[mapmod.Seg].new()
+    @subsectors = Array[mapmod.Subsector].new()
+    @nodes = Array[mapmod.BspNode].new()
+    @things = Array[mapmod.ThingDef].new()
+  end
+
+  def add_vertex(x: I32, y: I32) -> I32
+    i: Usize = 0
+    while i < @vx_i32.len
+      if @vx_i32[i] == x and @vy_i32[i] == y
+        return i.to_i32
+      end
+      i += 1
+    end
+    idx = @vertices.len.to_i32
+    @vx_i32.push(x)
+    @vy_i32.push(y)
+    @vertices.push(mapmod.Vertex {
+      x: fx.fixed_from_i32(x),
+      y: fx.fixed_from_i32(y)
+    })
+    idx
+  end
+
+  def add_sector(
+    floor_h: I32,
+    ceil_h: I32,
+    floor_pic: String,
+    ceil_pic: String,
+    light: I32,
+    special: I32,
+    tag: I32
+  ) -> I32
+    idx = @sectors.len.to_i32
+    @sectors.push(mapmod.Sector {
+      floor_h: fx.fixed_from_i32(floor_h),
+      ceil_h: fx.fixed_from_i32(ceil_h),
+      floor_pic: floor_pic,
+      ceil_pic: ceil_pic,
+      floor_flat: @arch.find_flat(floor_pic),
+      ceil_flat: @arch.find_flat(ceil_pic),
+      is_sky_ceil: ceil_pic == "F_SKY1",
+      light_level: light,
+      special: special,
+      tag: tag
+    })
+    idx
+  end
+
+  def add_sidedef(upper: String, lower: String, mid: String, sector: I32) -> I32
+    idx = @sidedefs.len.to_i32
+    @sidedefs.push(mapmod.Sidedef {
+      x_off: 0,
+      y_off: 0,
+      upper_tex_name: upper,
+      lower_tex_name: lower,
+      mid_tex_name: mid,
+      upper_tex: @arch.find_texture(upper),
+      lower_tex: @arch.find_texture(lower),
+      mid_tex: @arch.find_texture(mid),
+      sector: sector
+    })
+    idx
+  end
+
+  def add_linedef(
+    v1: I32,
+    v2: I32,
+    flags: U16,
+    special: I32,
+    tag: I32,
+    rs: I32,
+    ls: I32
+  ) -> I32
+    va = @vertices[v1.to_usize]
+    vb = @vertices[v2.to_usize]
+    dx = vb.x - va.x
+    dy = vb.y - va.y
+    btop = va.y
+    bbot = vb.y
+    if vb.y > va.y
+      btop = vb.y
+      bbot = va.y
+    end
+    bleft = va.x
+    bright = vb.x
+    if vb.x < va.x
+      bleft = vb.x
+      bright = va.x
+    end
+    fsec: I32 = -1
+    bsec: I32 = -1
+    if rs >= 0 fsec = @sidedefs[rs.to_usize].sector end
+    if ls >= 0 bsec = @sidedefs[ls.to_usize].sector end
+
+    idx = @linedefs.len.to_i32
+    @linedefs.push(mapmod.Linedef {
+      v1: v1,
+      v2: v2,
+      flags: flags,
+      special: special,
+      tag: tag,
+      right_sidedef: rs,
+      left_sidedef: ls,
+      dx: dx,
+      dy: dy,
+      bbox_top: btop,
+      bbox_bottom: bbot,
+      bbox_left: bleft,
+      bbox_right: bright,
+      front_sector: fsec,
+      back_sector: bsec
+    })
+    idx
+  end
+
+  def add_seg(v1: I32, v2: I32, ld_idx: I32, dir: I32) -> Void
+    ld = @linedefs[ld_idx.to_usize]
+    sd = ld.right_sidedef
+    fsec = ld.front_sector
+    bsec = ld.back_sector
+    if dir != 0
+      sd = ld.left_sidedef
+      fsec = ld.back_sector
+      bsec = ld.front_sector
+    end
+    @segs.push(mapmod.Seg {
+      v1: v1,
+      v2: v2,
+      angle: seg_angle_bam(@vx_i32[v1.to_usize], @vy_i32[v1.to_usize], @vx_i32[v2.to_usize], @vy_i32[v2.to_usize]),
+      linedef: ld_idx,
+      direction: dir,
+      offset: 0,
+      sidedef: sd,
+      front_sector: fsec,
+      back_sector: bsec
+    })
+  end
+
+  def add_solid_wall_and_seg(
+    x1: I32,
+    y1: I32,
+    x2: I32,
+    y2: I32,
+    flags: U16,
+    special: I32,
+    sd_idx: I32
+  ) -> Void
+    v1 = self.add_vertex(x1, y1)
+    v2 = self.add_vertex(x2, y2)
+    ld = self.add_linedef(v1, v2, flags, special, 0, sd_idx, -1)
+    self.add_seg(v1, v2, ld, 0)
+  end
+
+  def finish_subsector(first_seg: I32, sector_idx: I32) -> I32
+    cnt = @segs.len.to_i32 - first_seg
+    idx = @subsectors.len.to_i32
+    @subsectors.push(mapmod.Subsector {
+      seg_count: cnt,
+      first_seg: first_seg,
+      sector: sector_idx
+    })
+    idx
+  end
+
+  def push_bsp_node(
+    px: I32,
+    py: I32,
+    pdx: I32,
+    pdy: I32,
+    r: BspRef,
+    l: BspRef
+  ) -> BspRef
+    br = StaticArray[fx.Fixed, 4].zero()
+    br[mapmod.bbox_top] = fx.fixed_from_i32(r.top)
+    br[mapmod.bbox_bottom] = fx.fixed_from_i32(r.bottom)
+    br[mapmod.bbox_left] = fx.fixed_from_i32(r.left)
+    br[mapmod.bbox_right] = fx.fixed_from_i32(r.right)
+
+    bl = StaticArray[fx.Fixed, 4].zero()
+    bl[mapmod.bbox_top] = fx.fixed_from_i32(l.top)
+    bl[mapmod.bbox_bottom] = fx.fixed_from_i32(l.bottom)
+    bl[mapmod.bbox_left] = fx.fixed_from_i32(l.left)
+    bl[mapmod.bbox_right] = fx.fixed_from_i32(l.right)
+
+    nid = @nodes.len.to_u16
+    @nodes.push(mapmod.BspNode {
+      x: fx.fixed_from_i32(px),
+      y: fx.fixed_from_i32(py),
+      dx: fx.fixed_from_i32(pdx),
+      dy: fx.fixed_from_i32(pdy),
+      bbox_right: br,
+      bbox_left: bl,
+      right_child: r.child_id,
+      left_child: l.child_id
+    })
+
+    utop = r.top
+    if l.top > utop utop = l.top end
+    ubot = r.bottom
+    if l.bottom < ubot ubot = l.bottom end
+    uleft = r.left
+    if l.left < uleft uleft = l.left end
+    uright = r.right
+    if l.right > uright uright = l.right end
+
+    BspRef {
+      child_id: nid,
+      top: utop,
+      bottom: ubot,
+      left: uleft,
+      right: uright
+    }
+  end
+
+  def add_thing(x: I32, y: I32, angle_deg: I32, thing_type: I32) -> Void
+    @things.push(mapmod.ThingDef {
+      x: fx.fixed_from_i32(x),
+      y: fx.fixed_from_i32(y),
+      angle: fx.bam_from_degrees(angle_deg),
+      thing_type: thing_type,
+      flags: 0x0007
+    })
+  end
+
+  def build_padded_blockmap() -> mapmod.Blockmap
+    if @vx_i32.len == 0
+      empty_blocks = Array[Array[I32]].new()
+      empty_blocks.push(Array[I32].new())
+      return mapmod.Blockmap {
+        origin_x: 0,
+        origin_y: 0,
+        cols: 1,
+        rows: 1,
+        blocks: empty_blocks
+      }
+    end
+    min_x = @vx_i32[0]
+    max_x = @vx_i32[0]
+    min_y = @vy_i32[0]
+    max_y = @vy_i32[0]
+    i: Usize = 1
+    while i < @vx_i32.len
+      x = @vx_i32[i]
+      y = @vy_i32[i]
+      if x < min_x min_x = x end
+      if x > max_x max_x = x end
+      if y < min_y min_y = y end
+      if y > max_y max_y = y end
+      i += 1
+    end
+
+    ox = min_x - 16
+    oy = min_y - 16
+    cols = ((max_x - ox) / 128) + 2
+    rows = ((max_y - oy) / 128) + 2
+    if cols < 1 cols = 1 end
+    if rows < 1 rows = 1 end
+    if cols > 512 cols = 512 end
+    if rows > 512 rows = 512 end
+
+    total = (cols * rows).to_usize
+    blocks = Array[Array[I32]].new()
+    k: Usize = 0
+    while k < total
+      blocks.push(Array[I32].new())
+      k += 1
+    end
+
+    li: Usize = 0
+    while li < @linedefs.len
+      ld = @linedefs[li]
+      bx0 = (fx.fixed_to_i32(ld.bbox_left) - ox) / 128
+      bx1 = (fx.fixed_to_i32(ld.bbox_right) - ox) / 128
+      by0 = (fx.fixed_to_i32(ld.bbox_bottom) - oy) / 128
+      by1 = (fx.fixed_to_i32(ld.bbox_top) - oy) / 128
+      if bx0 < 0 bx0 = 0 end
+      if by0 < 0 by0 = 0 end
+      if bx1 >= cols bx1 = cols - 1 end
+      if by1 >= rows by1 = rows - 1 end
+      by = by0
+      while by <= by1
+        bx = bx0
+        while bx <= bx1
+          blocks[(by * cols + bx).to_usize].push(li.to_i32)
+          bx += 1
+        end
+        by += 1
+      end
+      li += 1
+    end
+
+    mapmod.Blockmap {
+      origin_x: fx.fixed_from_i32(ox),
+      origin_y: fx.fixed_from_i32(oy),
+      cols: cols,
+      rows: rows,
+      blocks: blocks
+    }
+  end
+
+  def build_reject() -> Array[U8]
+    n = @sectors.len
+    byte_cnt = (n * n + 7) / 8
+    if byte_cnt < 1 byte_cnt = 1 end
+    out = Array[U8].new()
+    i: Usize = 0
+    while i < byte_cnt
+      out.push(0)
+      i += 1
+    end
+    out
+  end
+
+  def build_x_bsp(slabs: Array[SlabSpec], slab_refs: Array[BspRef], lo: Usize, hi: Usize) -> BspRef
+    if lo == hi
+      return slab_refs[lo]
+    end
+    mid = (lo + hi) / 2
+    r_ref = self.build_x_bsp(slabs, slab_refs, lo, mid)
+    l_ref = self.build_x_bsp(slabs, slab_refs, mid + 1, hi)
+    split_x = slabs[mid].x1
+    # Vertical partition pointing South (dx=0, dy=-1): right = West (x <= split_x), left = East (x > split_x)
+    self.push_bsp_node(split_x, 0, 0, -1, r_ref, l_ref)
+  end
+end
+
+def build_themes(arch: wad.WadArchive) -> Array[ThemePalette]
+  themes = Array[ThemePalette].new()
+
+  # Theme 0: Tech Base
+  t0_w = ["STARTAN2", "STARTAN3", "STARGR1", "WALLTECH"]
+  t0_a = ["STARG1", "COMPBLUE", "WALLTECH"]
+  t0_f = ["FLOOR4_8", "FLOOR0_1", "FLAT14", "FLR_TILE"]
+  t0_c = ["CEIL3_5", "FLAT19", "CEIL_MET"]
+  themes.push(ThemePalette {
+    wall: resolve_texture(arch, t0_w, "WALLTECH"),
+    accent: resolve_texture(arch, t0_a, "WALLTECH"),
+    floor: resolve_flat(arch, t0_f, "FLR_TILE"),
+    ceil: resolve_flat(arch, t0_c, "CEIL_MET")
+  })
+
+  # Theme 1: Stone Fortress
+  t1_w = ["STONE2", "STONE3", "GRAY1", "WALLBRIK"]
+  t1_a = ["METAL", "BRICK1", "STONE2", "WALLBRIK"]
+  t1_f = ["FLOOR5_1", "FLOOR5_2", "FLAT1", "FLR_TILE"]
+  t1_c = ["CEIL3_5", "FLAT5_4", "CEIL_MET"]
+  themes.push(ThemePalette {
+    wall: resolve_texture(arch, t1_w, "WALLBRIK"),
+    accent: resolve_texture(arch, t1_a, "WALLBRIK"),
+    floor: resolve_flat(arch, t1_f, "FLR_TILE"),
+    ceil: resolve_flat(arch, t1_c, "CEIL_MET")
+  })
+
+  # Theme 2: Industrial Bronze / Metal
+  t2_w = ["BRONZE1", "METAL", "PIPE2", "STARG1", "WALLTECH"]
+  t2_a = ["METAL", "COMPBLUE", "WALLBRIK"]
+  t2_f = ["FLAT14", "FLOOR4_8", "FLOOR5_1", "FLR_TILE"]
+  t2_c = ["CEIL5_1", "CEIL3_5", "CEIL_MET"]
+  themes.push(ThemePalette {
+    wall: resolve_texture(arch, t2_w, "WALLTECH"),
+    accent: resolve_texture(arch, t2_a, "WALLBRIK"),
+    floor: resolve_flat(arch, t2_f, "FLR_TILE"),
+    ceil: resolve_flat(arch, t2_c, "CEIL_MET")
+  })
+
+  # Theme 3: Boss Citadel
+  t3_w = ["MARBLE1", "REDWALL", "BRONZE1", "STONE2", "WALLBRIK"]
+  t3_a = ["METAL", "SP_HOT1", "COMPBLUE", "WALLTECH"]
+  t3_f = ["FLOOR5_1", "DEM1_5", "FLAT14", "FLR_TILE"]
+  t3_c = ["CEIL5_2", "CEIL3_5", "CEIL_MET"]
+  themes.push(ThemePalette {
+    wall: resolve_texture(arch, t3_w, "WALLBRIK"),
+    accent: resolve_texture(arch, t3_a, "WALLTECH"),
+    floor: resolve_flat(arch, t3_f, "FLR_TILE"),
+    ceil: resolve_flat(arch, t3_c, "CEIL_MET")
+  })
+
+  themes
+end
+
+def point_too_close(placed: Array[PlacedPoint], x: I32, y: I32, min_dist: I32) -> Bool
+  min_sq = min_dist * min_dist
+  i: Usize = 0
+  while i < placed.len
+    dx = placed[i].x - x
+    dy = placed[i].y - y
+    if dx * dx + dy * dy < min_sq
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def pick_monster_type(rng: ProcRng, floor_num: I32) -> I32
+  roll = rng.range_i32(0, 99)
+  if floor_num <= 1
+    if roll < 42 return 3004 end # Zombieman
+    if roll < 74 return 9 end    # Shotgunner
+    return 3001                  # Imp
+  elsif floor_num == 2
+    if roll < 25 return 3004 end
+    if roll < 52 return 9 end
+    if roll < 80 return 3001 end
+    return 3002                  # Demon
+  else
+    if roll < 22 return 9 end
+    if roll < 50 return 3001 end
+    if roll < 76 return 3002 end
+    return 3005                  # Cacodemon
+  end
+end
+
+def pick_ammo_type(rng: ProcRng, floor_num: I32) -> I32
+  roll = rng.range_i32(0, 99)
+  if floor_num <= 1
+    if roll < 50 return 2008 end # Shells
+    return 2007                  # Clip
+  elsif floor_num == 2
+    if roll < 40 return 2007 end
+    if roll < 80 return 2008 end
+    return 2010                  # Rocket
+  elsif floor_num == 3
+    if roll < 30 return 2008 end
+    if roll < 65 return 2010 end
+    return 2047                  # Cells
+  else
+    if roll < 25 return 2008 end
+    if roll < 55 return 2010 end
+    return 2047                  # Cells
+  end
+end
+
+def boss_spec_name(floor_num: I32) -> String
+  if floor_num <= 1 return "DREAD WARDEN" end
+  if floor_num == 2 return "IRON WARLORD" end
+  if floor_num == 3 return "CYBER ARCHON" end
+  "VOID OVERLORD"
+end
+
+def boss_spec_hp(floor_num: I32) -> I32
+  if floor_num <= 1 return 550 end
+  if floor_num == 2 return 850 end
+  if floor_num == 3 return 1150 end
+  1400 + 300 * (floor_num - 4)
+end
+
+def boss_spec_tier(floor_num: I32) -> I32
+  if floor_num <= 1 return 1 end
+  if floor_num == 2 return 2 end
+  if floor_num == 3 return 3 end
+  4
+end
+
+def boss_spec_thing_type(floor_num: I32) -> I32
+  if floor_num <= 1 return thing_type_boss_base end
+  if floor_num == 2 return thing_type_boss_base + 1 end
+  if floor_num == 3 return thing_type_boss_base + 2 end
+  thing_type_boss_base + 3
+end
+
+def generate_procedural_map(arch: wad.WadArchive, seed: U64, floor_num: I32) -> ProcGenResult
+  fl = floor_num
+  if fl < 1 fl = 1 end
+
+  rng = ProcRng.new(seed, fl)
+  themes = build_themes(arch)
+  door_cands = ["BIGDOOR2", "BIGDOOR1", "DOOR1", "DOOR_TEX"]
+  door_tex = resolve_texture(arch, door_cands, "DOOR_TEX")
+  track_cands = ["DOORTRAK", "SUPPORT2", "METAL", "WALLTECH"]
+  track_tex = resolve_texture(arch, track_cands, "WALLTECH")
+  step_cands = ["STEP2", "STEP1", "METAL", "STEP_TEX"]
+  step_tex = resolve_texture(arch, step_cands, "STEP_TEX")
+  exit_cands = ["SW1EXIT", "SW1COMP", "SW1STRTN", "SW1BRCOM", "WALLTECH"]
+  exit_tex = resolve_texture(arch, exit_cands, "SW1EXIT")
+  has_sky_flat = arch.find_flat("F_SKY1") >= 0
+
+  extra_rooms = fl
+  if extra_rooms > 6 extra_rooms = 6 end
+  proc_rooms = 4 + extra_rooms # 5..10 procedural rooms
+
+  slabs = Array[SlabSpec].new()
+  cur_x: I32 = 0
+  prev_floor: I32 = 0
+
+  # 1. Sector 0: Spawn Bay (256x256, centered at y=0)
+  slabs.push(SlabSpec {
+    is_door: false,
+    is_spawn: true,
+    is_boss_arena: false,
+    x0: cur_x,
+    x1: cur_x + 256,
+    y0: -128,
+    y1: 128,
+    floor_h: 0,
+    ceil_h: 128,
+    light: 192,
+    special: 0,
+    is_sky: false,
+    theme_idx: 0,
+    sector_idx: -1,
+    subsector_idx: -1,
+    north: empty_wing(),
+    south: empty_wing()
+  })
+  cur_x += 256
+
+  # 2. Procedural Rooms 1..proc_rooms with optional DR doors and North/South side wings
+  widths: StaticArray[I32, 4] = [192, 256, 320, 384]
+  half_heights: StaticArray[I32, 5] = [112, 128, 160, 192, 224]
+  ceil_heights: StaticArray[I32, 4] = [128, 160, 192, 224]
+
+  r_idx: I32 = 0
+  while r_idx < proc_rooms
+    # Insert a manual DR door before selected rooms (always before first room or ~40% chance)
+    want_door = (r_idx == 0) or rng.chance(40)
+    if want_door
+      slabs.push(SlabSpec {
+        is_door: true,
+        is_spawn: false,
+        is_boss_arena: false,
+        x0: cur_x,
+        x1: cur_x + 48,
+        y0: -64,
+        y1: 64,
+        floor_h: prev_floor,
+        ceil_h: prev_floor,
+        light: 168,
+        special: 0,
+        is_sky: false,
+        theme_idx: 0,
+        sector_idx: -1,
+        subsector_idx: -1,
+        north: empty_wing(),
+        south: empty_wing()
+      })
+      cur_x += 48
+    end
+
+    rw = widths[rng.range_i32(0, 3).to_usize]
+    hy = half_heights[rng.range_i32(0, 4).to_usize]
+    y_shift: I32 = 0
+    if hy >= 160
+      sh_roll = rng.range_i32(0, 2)
+      if sh_roll == 1 y_shift = 32 end
+      if sh_roll == 2 y_shift = -32 end
+    end
+    ry0 = -hy + y_shift
+    ry1 = hy + y_shift
+
+    # Walkable floor step (0 or 16, always <= 16 step delta from prev_floor)
+    rf: I32 = 0
+    if prev_floor == 0
+      if rng.chance(35) rf = 16 end
+    else
+      if rng.chance(55) rf = 0 else rf = 16 end
+    end
+    prev_floor = rf
+
+    rc = ceil_heights[rng.range_i32(0, 3).to_usize]
+    is_sky = has_sky_flat and (rc == 224) and rng.chance(70)
+    rlight = 128 + rng.range_i32(0, 6) * 16
+    if is_sky
+      rlight = 224
+    end
+    rspec: I32 = 0
+    if !is_sky and rng.chance(20)
+      if rng.chance(60)
+        rspec = 1
+      else
+        rspec = 2
+      end
+    end
+    rtheme = rng.range_i32(0, 2)
+
+    # Optional North / South side wings on rooms wide enough (>= 256)
+    nwing = empty_wing()
+    swing = empty_wing()
+    if rw >= 256 and rng.chance(45)
+      wing_w: I32 = 160
+      if rw >= 320 and rng.chance(50) wing_w = 192 end
+      wing_d = 128 + rng.range_i32(0, 1) * 32
+      wx0 = cur_x + (rw - wing_w) / 2
+      wx1 = wx0 + wing_w
+      px0 = wx0 + 16
+      px1 = wx1 - 16
+      if px1 - px0 < 128
+        px0 = wx0
+        px1 = wx1
+      end
+      nwing = WingSpec {
+        present: true,
+        x0: wx0,
+        x1: wx1,
+        px0: px0,
+        px1: px1,
+        outer_y: ry1 + wing_d,
+        floor_h: rf,
+        ceil_h: 128,
+        light: 160,
+        special: 0,
+        theme_idx: (rtheme + 1) % 3,
+        sector_idx: -1,
+        subsector_idx: -1,
+        portal_ld: -1
+      }
+    end
+    if rw >= 256 and rng.chance(40)
+      wing_w: I32 = 160
+      if rw >= 320 and rng.chance(50) wing_w = 192 end
+      wing_d = 128 + rng.range_i32(0, 1) * 32
+      wx0 = cur_x + (rw - wing_w) / 2
+      wx1 = wx0 + wing_w
+      px0 = wx0 + 16
+      px1 = wx1 - 16
+      if px1 - px0 < 128
+        px0 = wx0
+        px1 = wx1
+      end
+      swing = WingSpec {
+        present: true,
+        x0: wx0,
+        x1: wx1,
+        px0: px0,
+        px1: px1,
+        outer_y: ry0 - wing_d,
+        floor_h: rf,
+        ceil_h: 128,
+        light: 160,
+        special: 0,
+        theme_idx: (rtheme + 2) % 3,
+        sector_idx: -1,
+        subsector_idx: -1,
+        portal_ld: -1
+      }
+    end
+
+    slabs.push(SlabSpec {
+      is_door: false,
+      is_spawn: false,
+      is_boss_arena: false,
+      x0: cur_x,
+      x1: cur_x + rw,
+      y0: ry0,
+      y1: ry1,
+      floor_h: rf,
+      ceil_h: rc,
+      light: rlight,
+      special: rspec,
+      is_sky: is_sky,
+      theme_idx: rtheme,
+      sector_idx: -1,
+      subsector_idx: -1,
+      north: nwing,
+      south: swing
+    })
+    cur_x += rw
+    r_idx += 1
+  end
+
+  # 3. Dramatic Boss Entrance Door (DR manual door so boss waits inside!)
+  slabs.push(SlabSpec {
+    is_door: true,
+    is_spawn: false,
+    is_boss_arena: false,
+    x0: cur_x,
+    x1: cur_x + 48,
+    y0: -64,
+    y1: 64,
+    floor_h: prev_floor,
+    ceil_h: prev_floor,
+    light: 160,
+    special: 0,
+    is_sky: false,
+    theme_idx: 3,
+    sector_idx: -1,
+    subsector_idx: -1,
+    north: empty_wing(),
+    south: empty_wing()
+  })
+  cur_x += 48
+
+  # 4. Final Room: Boss Arena (448x448 or 512x512, tall dramatic ceiling or open sky)
+  arena_sz: I32 = 448
+  if rng.chance(50) arena_sz = 512 end
+  arena_hy = arena_sz / 2
+  arena_sky = has_sky_flat and ((fl % 2) == 0)
+  arena_light: I32 = 192
+  if arena_sky arena_light = 216 end
+  slabs.push(SlabSpec {
+    is_door: false,
+    is_spawn: false,
+    is_boss_arena: true,
+    x0: cur_x,
+    x1: cur_x + arena_sz,
+    y0: -arena_hy,
+    y1: arena_hy,
+    floor_h: 0,
+    ceil_h: 224,
+    light: arena_light,
+    special: 0,
+    is_sky: arena_sky,
+    theme_idx: 3,
+    sector_idx: -1,
+    subsector_idx: -1,
+    north: empty_wing(),
+    south: empty_wing()
+  })
+
+  # 5. Allocate Sectors for all slabs and side wings
+  b = ProcMapBuilder.new(arch)
+  total_rooms: I32 = 0
+  si: Usize = 0
+  while si < slabs.len
+    sl = slabs[si]
+    th = themes[sl.theme_idx.to_usize]
+    cpic = th.ceil
+    if sl.is_sky cpic = "F_SKY1" end
+    sl.sector_idx = b.add_sector(sl.floor_h, sl.ceil_h, th.floor, cpic, sl.light, sl.special, 0)
+    if !sl.is_door
+      total_rooms += 1
+    end
+
+    if sl.north.present
+      nth = themes[sl.north.theme_idx.to_usize]
+      sl.north.sector_idx = b.add_sector(sl.north.floor_h, sl.north.ceil_h, nth.floor, nth.ceil, sl.north.light, sl.north.special, 0)
+      total_rooms += 1
+    end
+    if sl.south.present
+      sth = themes[sl.south.theme_idx.to_usize]
+      sl.south.sector_idx = b.add_sector(sl.south.floor_h, sl.south.ceil_h, sth.floor, sth.ceil, sl.south.light, sl.south.special, 0)
+      total_rooms += 1
+    end
+    slabs[si] = sl
+    si += 1
+  end
+
+  # 6. Pre-create shared East-West portal linedefs between consecutive slabs
+  seams = Array[SeamPortal].new()
+  smi: Usize = 0
+  while smi + 1 < slabs.len
+    wa = slabs[smi]
+    ea = slabs[smi + 1]
+    sx = wa.x1
+    py0: I32 = -64
+    py1: I32 = 64
+
+    if !wa.is_door and !ea.is_door
+      ov0 = wa.y0
+      if ea.y0 > ov0 ov0 = ea.y0 end
+      ov1 = wa.y1
+      if ea.y1 < ov1 ov1 = ea.y1 end
+      if ov1 - ov0 >= 192
+        py0 = -80
+        py1 = 80
+        if py0 < ov0 py0 = ov0 end
+        if py1 > ov1 py1 = ov1 end
+      end
+    end
+
+    if ea.is_door
+      # West room -> Door: v1=(sx, py1) -> v2=(sx, py0), front=West, back=Door, special=1
+      v1 = b.add_vertex(sx, py1)
+      v2 = b.add_vertex(sx, py0)
+      rs = b.add_sidedef(door_tex, step_tex, "-", wa.sector_idx)
+      ls = b.add_sidedef(door_tex, step_tex, "-", ea.sector_idx)
+      ld = b.add_linedef(v1, v2, mapmod.ml_twosided, 1, 0, rs, ls)
+      seams.push(SeamPortal { py0: py0, py1: py1, ld_idx: ld, west_dir: 0, east_dir: 1 })
+    elsif wa.is_door
+      # Door -> East room: v1=(sx, py0) -> v2=(sx, py1), front=East, back=Door, special=1
+      v1 = b.add_vertex(sx, py0)
+      v2 = b.add_vertex(sx, py1)
+      rs = b.add_sidedef(door_tex, step_tex, "-", ea.sector_idx)
+      ls = b.add_sidedef(door_tex, step_tex, "-", wa.sector_idx)
+      ld = b.add_linedef(v1, v2, mapmod.ml_twosided, 1, 0, rs, ls)
+      seams.push(SeamPortal { py0: py0, py1: py1, ld_idx: ld, west_dir: 1, east_dir: 0 })
+    else
+      # Open portal between two rooms: v1=(sx, py1) -> v2=(sx, py0), front=West, back=East
+      v1 = b.add_vertex(sx, py1)
+      v2 = b.add_vertex(sx, py0)
+      wth = themes[wa.theme_idx.to_usize]
+      eth = themes[ea.theme_idx.to_usize]
+      rs = b.add_sidedef(wth.accent, step_tex, "-", wa.sector_idx)
+      ls = b.add_sidedef(eth.accent, step_tex, "-", ea.sector_idx)
+      ld = b.add_linedef(v1, v2, mapmod.ml_twosided, 0, 0, rs, ls)
+      seams.push(SeamPortal { py0: py0, py1: py1, ld_idx: ld, west_dir: 0, east_dir: 1 })
+    end
+    smi += 1
+  end
+
+  # 7. Pre-create shared North & South wing portal linedefs
+  wi: Usize = 0
+  while wi < slabs.len
+    sl = slabs[wi]
+    rth = themes[sl.theme_idx.to_usize]
+    if sl.north.present
+      nth = themes[sl.north.theme_idx.to_usize]
+      v1 = b.add_vertex(sl.north.px0, sl.y1)
+      v2 = b.add_vertex(sl.north.px1, sl.y1)
+      rs = b.add_sidedef(rth.accent, step_tex, "-", sl.sector_idx)
+      ls = b.add_sidedef(nth.accent, step_tex, "-", sl.north.sector_idx)
+      sl.north.portal_ld = b.add_linedef(v1, v2, mapmod.ml_twosided, 0, 0, rs, ls)
+    end
+    if sl.south.present
+      sth = themes[sl.south.theme_idx.to_usize]
+      v1 = b.add_vertex(sl.south.px1, sl.y0)
+      v2 = b.add_vertex(sl.south.px0, sl.y0)
+      rs = b.add_sidedef(rth.accent, step_tex, "-", sl.sector_idx)
+      ls = b.add_sidedef(sth.accent, step_tex, "-", sl.south.sector_idx)
+      sl.south.portal_ld = b.add_linedef(v1, v2, mapmod.ml_twosided, 0, 0, rs, ls)
+    end
+    slabs[wi] = sl
+    wi += 1
+  end
+
+  # 8. Build clockwise perimeter linedefs, segs, and convex subsectors for every slab and wing
+  ml_solid: U16 = mapmod.ml_blocking
+  ml_track: U16 = mapmod.ml_blocking | mapmod.ml_dontpegbottom
+
+  gi: Usize = 0
+  while gi < slabs.len
+    sl = slabs[gi]
+    th = themes[sl.theme_idx.to_usize]
+    wall_tex = th.wall
+    wall_flags = ml_solid
+    if sl.is_door
+      wall_tex = track_tex
+      wall_flags = ml_track
+    end
+    solid_sd = b.add_sidedef("-", "-", wall_tex, sl.sector_idx)
+    first_seg = b.segs.len.to_i32
+
+    # West edge: (x0, y0) -> (x0, y1) going North
+    if gi > 0
+      wsm = seams[gi - 1]
+      if sl.y0 < wsm.py0
+        b.add_solid_wall_and_seg(sl.x0, sl.y0, sl.x0, wsm.py0, wall_flags, 0, solid_sd)
+      end
+      vp0 = b.add_vertex(sl.x0, wsm.py0)
+      vp1 = b.add_vertex(sl.x0, wsm.py1)
+      b.add_seg(vp0, vp1, wsm.ld_idx, wsm.east_dir)
+      if wsm.py1 < sl.y1
+        b.add_solid_wall_and_seg(sl.x0, wsm.py1, sl.x0, sl.y1, wall_flags, 0, solid_sd)
+      end
+    else
+      b.add_solid_wall_and_seg(sl.x0, sl.y0, sl.x0, sl.y1, wall_flags, 0, solid_sd)
+    end
+
+    # North edge: (x0, y1) -> (x1, y1) going East
+    if sl.north.present
+      if sl.x0 < sl.north.px0
+        b.add_solid_wall_and_seg(sl.x0, sl.y1, sl.north.px0, sl.y1, wall_flags, 0, solid_sd)
+      end
+      vn0 = b.add_vertex(sl.north.px0, sl.y1)
+      vn1 = b.add_vertex(sl.north.px1, sl.y1)
+      b.add_seg(vn0, vn1, sl.north.portal_ld, 0)
+      if sl.north.px1 < sl.x1
+        b.add_solid_wall_and_seg(sl.north.px1, sl.y1, sl.x1, sl.y1, wall_flags, 0, solid_sd)
+      end
+    else
+      b.add_solid_wall_and_seg(sl.x0, sl.y1, sl.x1, sl.y1, wall_flags, 0, solid_sd)
+    end
+
+    # East edge: (x1, y1) -> (x1, y0) going South
+    if gi + 1 < slabs.len
+      esm = seams[gi]
+      if esm.py1 < sl.y1
+        b.add_solid_wall_and_seg(sl.x1, sl.y1, sl.x1, esm.py1, wall_flags, 0, solid_sd)
+      end
+      vp1 = b.add_vertex(sl.x1, esm.py1)
+      vp0 = b.add_vertex(sl.x1, esm.py0)
+      b.add_seg(vp1, vp0, esm.ld_idx, esm.west_dir)
+      if sl.y0 < esm.py0
+        b.add_solid_wall_and_seg(sl.x1, esm.py0, sl.x1, sl.y0, wall_flags, 0, solid_sd)
+      end
+    elsif sl.is_boss_arena
+      # Boss Arena far East wall with centered Exit Switch (special = 11, SW1EXIT)
+      exit_sd = b.add_sidedef("-", "-", exit_tex, sl.sector_idx)
+      b.add_solid_wall_and_seg(sl.x1, sl.y1, sl.x1, 32, ml_solid, 0, solid_sd)
+      b.add_solid_wall_and_seg(sl.x1, 32, sl.x1, -32, ml_solid, 11, exit_sd)
+      b.add_solid_wall_and_seg(sl.x1, -32, sl.x1, sl.y0, ml_solid, 0, solid_sd)
+    else
+      b.add_solid_wall_and_seg(sl.x1, sl.y1, sl.x1, sl.y0, wall_flags, 0, solid_sd)
+    end
+
+    # South edge: (x1, y0) -> (x0, y0) going West
+    if sl.south.present
+      if sl.south.px1 < sl.x1
+        b.add_solid_wall_and_seg(sl.x1, sl.y0, sl.south.px1, sl.y0, wall_flags, 0, solid_sd)
+      end
+      vs1 = b.add_vertex(sl.south.px1, sl.y0)
+      vs0 = b.add_vertex(sl.south.px0, sl.y0)
+      b.add_seg(vs1, vs0, sl.south.portal_ld, 0)
+      if sl.x0 < sl.south.px0
+        b.add_solid_wall_and_seg(sl.south.px0, sl.y0, sl.x0, sl.y0, wall_flags, 0, solid_sd)
+      end
+    else
+      b.add_solid_wall_and_seg(sl.x1, sl.y0, sl.x0, sl.y0, wall_flags, 0, solid_sd)
+    end
+
+    sl.subsector_idx = b.finish_subsector(first_seg, sl.sector_idx)
+
+    # North wing subsector (clockwise: West -> North -> East -> South portal)
+    if sl.north.present
+      nw = sl.north
+      nth = themes[nw.theme_idx.to_usize]
+      nsd = b.add_sidedef("-", "-", nth.wall, nw.sector_idx)
+      n_first = b.segs.len.to_i32
+      b.add_solid_wall_and_seg(nw.x0, sl.y1, nw.x0, nw.outer_y, ml_solid, 0, nsd)
+      b.add_solid_wall_and_seg(nw.x0, nw.outer_y, nw.x1, nw.outer_y, ml_solid, 0, nsd)
+      b.add_solid_wall_and_seg(nw.x1, nw.outer_y, nw.x1, sl.y1, ml_solid, 0, nsd)
+      if nw.px1 < nw.x1
+        b.add_solid_wall_and_seg(nw.x1, sl.y1, nw.px1, sl.y1, ml_solid, 0, nsd)
+      end
+      vn1 = b.add_vertex(nw.px1, sl.y1)
+      vn0 = b.add_vertex(nw.px0, sl.y1)
+      b.add_seg(vn1, vn0, nw.portal_ld, 1)
+      if nw.x0 < nw.px0
+        b.add_solid_wall_and_seg(nw.px0, sl.y1, nw.x0, sl.y1, ml_solid, 0, nsd)
+      end
+      sl.north.subsector_idx = b.finish_subsector(n_first, nw.sector_idx)
+    end
+
+    # South wing subsector (clockwise: West -> North portal -> East -> South)
+    if sl.south.present
+      sw = sl.south
+      sth = themes[sw.theme_idx.to_usize]
+      ssd = b.add_sidedef("-", "-", sth.wall, sw.sector_idx)
+      s_first = b.segs.len.to_i32
+      b.add_solid_wall_and_seg(sw.x0, sw.outer_y, sw.x0, sl.y0, ml_solid, 0, ssd)
+      if sw.x0 < sw.px0
+        b.add_solid_wall_and_seg(sw.x0, sl.y0, sw.px0, sl.y0, ml_solid, 0, ssd)
+      end
+      vs0 = b.add_vertex(sw.px0, sl.y0)
+      vs1 = b.add_vertex(sw.px1, sl.y0)
+      b.add_seg(vs0, vs1, sw.portal_ld, 1)
+      if sw.px1 < sw.x1
+        b.add_solid_wall_and_seg(sw.px1, sl.y0, sw.x1, sl.y0, ml_solid, 0, ssd)
+      end
+      b.add_solid_wall_and_seg(sw.x1, sl.y0, sw.x1, sw.outer_y, ml_solid, 0, ssd)
+      b.add_solid_wall_and_seg(sw.x1, sw.outer_y, sw.x0, sw.outer_y, ml_solid, 0, ssd)
+      sl.south.subsector_idx = b.finish_subsector(s_first, sw.sector_idx)
+    end
+
+    slabs[gi] = sl
+    gi += 1
+  end
+
+  # 9. Build exact, cycle-free, balanced binary BSP tree
+  slab_refs = Array[BspRef].new()
+  bi: Usize = 0
+  while bi < slabs.len
+    sl = slabs[bi]
+    cur = BspRef {
+      child_id: mapmod.nf_subsector | sl.subsector_idx.to_u16,
+      top: sl.y1,
+      bottom: sl.y0,
+      left: sl.x0,
+      right: sl.x1
+    }
+    if sl.north.present
+      nref = BspRef {
+        child_id: mapmod.nf_subsector | sl.north.subsector_idx.to_u16,
+        top: sl.north.outer_y,
+        bottom: sl.y1,
+        left: sl.north.x0,
+        right: sl.north.x1
+      }
+      # Horizontal partition pointing East (dx=+1, dy=0): right = South (y <= sl.y1), left = North (y > sl.y1)
+      cur = b.push_bsp_node(sl.x0, sl.y1, 1, 0, cur, nref)
+    end
+    if sl.south.present
+      sref = BspRef {
+        child_id: mapmod.nf_subsector | sl.south.subsector_idx.to_u16,
+        top: sl.y0,
+        bottom: sl.south.outer_y,
+        left: sl.south.x0,
+        right: sl.south.x1
+      }
+      # Horizontal partition pointing East (dx=+1, dy=0): right = South (y <= sl.y0), left = North (y > sl.y0)
+      cur = b.push_bsp_node(sl.x0, sl.y0, 1, 0, sref, cur)
+    end
+    slab_refs.push(cur)
+    bi += 1
+  end
+
+  if slab_refs.len > 1
+    _ = b.build_x_bsp(slabs, slab_refs, 0, slab_refs.len - 1)
+  end
+
+  # 10. Populate THINGS (Spawn Bay, procedural encounters, side-wing loot, and Boss Arena)
+  boss_name = boss_spec_name(fl)
+  boss_hp = boss_spec_hp(fl)
+  boss_tier = boss_spec_tier(fl)
+  boss_tt = boss_spec_thing_type(fl)
+
+  ti: Usize = 0
+  while ti < slabs.len
+    sl = slabs[ti]
+    if sl.is_spawn
+      # Player 1 start facing East
+      b.add_thing(sl.x0 + 64, 0, 0, 1)
+      # Floor-scaled weapon upgrade + starting ammo + stimpack
+      if fl == 1
+        b.add_thing(sl.x0 + 144, 0, 0, 2001)     # Shotgun
+        b.add_thing(sl.x0 + 144, 64, 0, 2049)    # Shell box
+      elsif fl == 2
+        b.add_thing(sl.x0 + 144, 0, 0, 2002)     # Chaingun
+        b.add_thing(sl.x0 + 144, 64, 0, 2048)    # Ammo box
+        b.add_thing(sl.x0 + 112, 64, 0, 2008)    # Shells
+      elsif fl == 3
+        b.add_thing(sl.x0 + 144, 0, 0, 2003)     # Rocket Launcher
+        b.add_thing(sl.x0 + 144, 64, 0, 2010)    # Rockets
+        b.add_thing(sl.x0 + 184, 64, 0, 2010)
+      elsif fl == 4
+        b.add_thing(sl.x0 + 144, 0, 0, 2004)     # Plasma Rifle
+        b.add_thing(sl.x0 + 144, 64, 0, 2047)    # Energy cells
+      else
+        b.add_thing(sl.x0 + 144, 0, 0, 2006)     # BFG
+        b.add_thing(sl.x0 + 144, 64, 0, 2047)    # Energy cells
+        b.add_thing(sl.x0 + 184, 64, 0, 2047)
+      end
+      b.add_thing(sl.x0 + 144, -64, 0, 2012)     # Medikit
+    elsif sl.is_boss_arena
+      cx = (sl.x0 + sl.x1) / 2
+      # Level Boss facing West toward entrance door
+      b.add_thing(cx + 48, 0, 180, boss_tt)
+
+      # Arena flanking guards on Floor 2+
+      if fl == 2
+        b.add_thing(cx, 144, 180, 3001)
+        b.add_thing(cx, -144, 180, 3001)
+      elsif fl >= 3
+        guard_tt: I32 = 3002
+        if fl >= 4 guard_tt = 3005 end
+        b.add_thing(cx, 152, 180, guard_tt)
+        b.add_thing(cx, -152, 180, guard_tt)
+      end
+
+      # Arena supplies & tactical barrels
+      b.add_thing(sl.x0 + 64, 144, 0, 2012)
+      b.add_thing(sl.x0 + 64, -144, 0, 2012)
+      arena_ammo = pick_ammo_type(rng, fl)
+      b.add_thing(sl.x0 + 128, 160, 0, arena_ammo)
+      b.add_thing(sl.x0 + 128, -160, 0, arena_ammo)
+      b.add_thing(cx - 48, 96, 0, 2035)
+      b.add_thing(cx - 48, -96, 0, 2035)
+    elsif !sl.is_door
+      placed = Array[PlacedPoint].new()
+      mcount = 1 + rng.range_i32(0, 1) + (fl / 3)
+      if mcount > 4 mcount = 4 end
+
+      mx_lo = sl.x0 + 48
+      mx_hi = sl.x1 - 48
+      my_lo = sl.y0 + 48
+      my_hi = sl.y1 - 48
+      if mx_hi >= mx_lo and my_hi >= my_lo
+        mi: I32 = 0
+        while mi < mcount
+          tries: I32 = 0
+          while tries < 8
+            px = rng.range_i32(mx_lo, mx_hi)
+            py = rng.range_i32(my_lo, my_hi)
+            if !point_too_close(placed, px, py, 56)
+              b.add_thing(px, py, 180, pick_monster_type(rng, fl))
+              placed.push(PlacedPoint { x: px, y: py })
+              break
+            end
+            tries += 1
+          end
+          mi += 1
+        end
+
+        # Optional barrel
+        if rng.chance(50)
+          bx = rng.range_i32(mx_lo, mx_hi)
+          by = rng.range_i32(my_lo, my_hi)
+          if !point_too_close(placed, bx, by, 48)
+            b.add_thing(bx, by, 0, 2035)
+            placed.push(PlacedPoint { x: bx, y: by })
+          end
+        end
+
+        # Optional medikit or ammo pickup
+        if rng.chance(60)
+          ix = rng.range_i32(mx_lo, mx_hi)
+          iy = rng.range_i32(my_lo, my_hi)
+          if !point_too_close(placed, ix, iy, 40)
+            itt = pick_ammo_type(rng, fl)
+            if rng.chance(38) itt = 2012 end
+            b.add_thing(ix, iy, 0, itt)
+            placed.push(PlacedPoint { x: ix, y: iy })
+          end
+        end
+      end
+
+      # Side-wing alcove loot + guard
+      if sl.north.present
+        wcx = (sl.north.x0 + sl.north.x1) / 2
+        wcy = (sl.y1 + sl.north.outer_y) / 2
+        armor_tt: I32 = 2018
+        if fl >= 3 armor_tt = 2019 end
+        b.add_thing(wcx, wcy + 16, 0, armor_tt)
+        b.add_thing(wcx - 32, wcy - 16, 270, pick_monster_type(rng, fl))
+      end
+      if sl.south.present
+        wcx = (sl.south.x0 + sl.south.x1) / 2
+        wcy = (sl.y0 + sl.south.outer_y) / 2
+        b.add_thing(wcx, wcy - 16, 0, 2012)
+        b.add_thing(wcx + 32, wcy + 16, 0, pick_ammo_type(rng, fl))
+      end
+    end
+    ti += 1
+  end
+
+  map_name = "PROC#{fl}"
+  bm = b.build_padded_blockmap()
+  rej = b.build_reject()
+
+  m = mapmod.MapData.new(
+    map_name,
+    b.vertices,
+    b.sectors,
+    b.sidedefs,
+    b.linedefs,
+    b.segs,
+    b.subsectors,
+    b.nodes,
+    b.things,
+    bm,
+    rej
+  )
+
+  ProcGenResult {
+    map: m,
+    boss_name: boss_name,
+    boss_hp: boss_hp,
+    boss_tier: boss_tier,
+    room_count: total_rooms,
+    seed: seed,
+    floor_num: fl
+  }
+end

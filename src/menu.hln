@@ -1,0 +1,1378 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Title, pause, options, intermission, and death overlays plus binary save/load
+# file helpers and WorldState-to-renderer frame bridge builders.
+
+import "std/env" as env
+import "std/fs" as fs
+import "std/math" as math
+import "std/result" as res
+import "std/str" as str
+import "osmium/hal_mem" as omem
+import "osmium/png_codec" as opng
+import "hlwin/events" as winev
+import "fixed" as fx
+import "wad" as wad
+import "world" as wld
+import "render_types" as rt
+import "render" as rnd
+import "h_logo_data" as hlogo
+
+const splash_fade_in_sec: F64 = 0.45
+const splash_hold_end_sec: F64 = 1.90
+const splash_total_sec: F64 = 2.50
+const splash_skip_min_sec: F64 = 0.35
+
+enum AppMode
+  title
+  playing
+  paused
+  options
+  intermission
+  dead_screen
+end
+
+struct MenuConfig
+  mouse_sens: F32
+  res_preset_idx: I32
+  render_scale_pct: I32
+  hud_mode: I32
+  sfx_volume: F32
+  skill: I32
+  episode: I32
+  show_perf: Bool
+end
+
+enum MenuAction
+  none
+  start_new_game
+  start_procedural
+  resume
+  save_game
+  load_game
+  apply_resolution
+  next_level
+  quit
+end
+
+def default_menu_config() -> MenuConfig
+  MenuConfig {
+    mouse_sens: 1.0.to_f32,
+    res_preset_idx: 3,
+    render_scale_pct: 100,
+    hud_mode: rt.hud_mode_classic,
+    sfx_volume: 0.8.to_f32,
+    skill: 3,
+    episode: 1,
+    show_perf: false
+  }
+end
+
+@[nogc]
+def preset_for_idx(idx: I32) -> rt.ResolutionPreset
+  if idx <= 0 return rt.ResolutionPreset.r320x200 end
+  if idx == 1 return rt.ResolutionPreset.r640x400 end
+  if idx == 2 return rt.ResolutionPreset.r720p end
+  if idx == 3 return rt.ResolutionPreset.r1080p end
+  if idx == 4 return rt.ResolutionPreset.r1440p end
+  rt.ResolutionPreset.r2160p
+end
+
+@[nogc]
+def preset_idx_for_dims(w: I32, h: I32) -> I32
+  if w == 320 and h == 200 return 0 end
+  if w == 640 and h == 400 return 1 end
+  if w == 1280 and h == 720 return 2 end
+  if w == 1920 and h == 1080 return 3 end
+  if w == 2560 and h == 1440 return 4 end
+  if w == 3840 and h == 2160 return 5 end
+  if w <= 480 return 0 end
+  if w <= 960 return 1 end
+  if w <= 1600 return 2 end
+  if w <= 2240 return 3 end
+  if w <= 3200 return 4 end
+  5
+end
+
+def preset_label(idx: I32) -> String
+  if idx < 0 return "AUTO" end
+  if idx == 0 return "320X200" end
+  if idx == 1 return "640X400" end
+  if idx == 2 return "1280X720" end
+  if idx == 3 return "1920X1080" end
+  if idx == 4 return "2560X1440" end
+  "3840X2160"
+end
+
+def hud_mode_label(mode: I32) -> String
+  if mode == rt.hud_mode_compact return "COMPACT" end
+  if mode == rt.hud_mode_none return "NONE" end
+  "CLASSIC"
+end
+
+def skill_label(skill: I32) -> String
+  if skill <= 1 return "NOVICE" end
+  if skill == 2 return "STANDARD" end
+  if skill == 3 return "VETERAN" end
+  if skill == 4 return "BRUTAL" end
+  "EXTREME"
+end
+
+def scaled_render_dims(base: rt.RenderDims, scale_pct: I32) -> rt.RenderDims
+  pct = scale_pct
+  if pct < 50 pct = 50 end
+  if pct > 100 pct = 100 end
+  sw = (base.width * pct) / 100
+  sh = (base.height * pct) / 100
+  rt.clamp_render_dimensions(sw, sh)
+end
+
+def format_fixed_tenth(v: F32) -> String
+  tenths = (v.to_f64 * 10.0 + 0.5).to_i32
+  if tenths < 0 tenths = 0 end
+  whole = tenths / 10
+  frac = tenths % 10
+  "#{whole}.#{frac}"
+end
+
+def format_time_mmss(tics: I32) -> String
+  total_sec = tics / wld.ticrate
+  if total_sec < 0 total_sec = 0 end
+  mins = total_sec / 60
+  secs = total_sec % 60
+  mstr = "#{mins}"
+  if mins < 10 mstr = "0#{mins}" end
+  sstr = "#{secs}"
+  if secs < 10 sstr = "0#{secs}" end
+  "#{mstr}:#{sstr}"
+end
+
+def compute_pct(done: I32, total: I32) -> I32
+  if total <= 0
+    return 100
+  end
+  p = (done * 100) / total
+  if p < 0 p = 0 end
+  if p > 100 p = 100 end
+  p
+end
+
+@[nogc]
+def dim_framebuffer_half(fb: Ptr[U32], w: I32, h: I32) -> Void
+  total = w.to_usize * h.to_usize
+  i: Usize = 0
+  while i < total
+    px = fb[i]
+    fb[i] = 0xFF000000 | ((px >> 1) & 0x007F7F7F)
+    i += 1
+  end
+end
+
+@[nogc]
+def tint_framebuffer_red(fb: Ptr[U32], w: I32, h: I32) -> Void
+  total = w.to_usize * h.to_usize
+  i: Usize = 0
+  while i < total
+    px = fb[i]
+    r = (px >> 16) & 0xFF
+    g = (px >> 8) & 0xFF
+    b = px & 0xFF
+    nr = (r >> 1) + 100
+    if nr > 255 nr = 255 end
+    ng = g >> 2
+    nb = b >> 2
+    fb[i] = 0xFF000000 | (nr << 16) | (ng << 8) | nb
+    i += 1
+  end
+end
+
+@[nogc]
+def draw_dark_gradient(fb: Ptr[U32], w: I32, h: I32, top_r: U32, top_g: U32, top_b: U32, bot_r: U32, bot_g: U32, bot_b: U32) -> Void
+  if w <= 0 or h <= 0
+    return
+  end
+  den = h
+  if den < 1 den = 1 end
+  y: I32 = 0
+  while y < h
+    r = (top_r * (den - y).to_u32 + bot_r * y.to_u32) / den.to_u32
+    g = (top_g * (den - y).to_u32 + bot_g * y.to_u32) / den.to_u32
+    b = (top_b * (den - y).to_u32 + bot_b * y.to_u32) / den.to_u32
+    c = 0xFF000000 | (r << 16) | (g << 8) | b
+    row = y.to_usize * w.to_usize
+    x: I32 = 0
+    while x < w
+      fb[row + x.to_usize] = c
+      x += 1
+    end
+    y += 1
+  end
+end
+
+def blit_patch_fill_argb(fb: Ptr[U32], w: I32, h: I32, arch: wad.WadArchive, pat: wad.Patch) -> Void
+  if w <= 0 or h <= 0 or pat.width <= 0 or pat.height <= 0
+    return
+  end
+  pw = pat.width
+  ph = pat.height
+  y: I32 = 0
+  while y < h
+    sy = (y * ph) / h
+    if sy >= ph sy = ph - 1 end
+    row = y.to_usize * w.to_usize
+    x: I32 = 0
+    while x < w
+      sx = (x * pw) / w
+      if sx >= pw sx = pw - 1 end
+      pidx = (sx * ph + sy).to_usize
+      if pidx < pat.pixels.len and pidx < pat.opaque.len and pat.opaque[pidx] != 0
+        fb[row + x.to_usize] = arch.palette_color(0, pat.pixels[pidx])
+      else
+        fb[row + x.to_usize] = 0xFF100A0C
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def draw_box_border(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  x0: I32,
+  y0: I32,
+  bw: I32,
+  bh: I32,
+  thick: I32,
+  fill_color: U32,
+  fill_alpha: U32,
+  border_color: U32
+) -> Void
+  rnd.rnd_draw_rect_argb(fb, w, h, x0, y0, bw, bh, fill_color, fill_alpha)
+  t = thick
+  if t < 1 t = 1 end
+  rnd.rnd_draw_rect_argb(fb, w, h, x0, y0, bw, t, border_color, 255)
+  rnd.rnd_draw_rect_argb(fb, w, h, x0, y0 + bh - t, bw, t, border_color, 255)
+  rnd.rnd_draw_rect_argb(fb, w, h, x0, y0, t, bh, border_color, 255)
+  rnd.rnd_draw_rect_argb(fb, w, h, x0 + bw - t, y0, t, bh, border_color, 255)
+end
+
+@[nogc]
+def draw_centered_text(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  center_x: I32,
+  y: I32,
+  text: String,
+  scale: I32,
+  color: U32
+) -> Void
+  sc = scale
+  if sc < 1 sc = 1 end
+  tw = text.len.to_i32 * 6 * sc
+  x = center_x - (tw / 2)
+  rnd.rnd_draw_text_str_argb(fb, w, h, x, y, text, sc, color, true)
+end
+
+class MenuState
+  mode: AppMode
+  prev_mode: AppMode
+  cursor: I32
+  config: MenuConfig
+  banner_msg: String
+  banner_tics: I32
+  save_path: String
+  cached_title_lump: I32
+  cached_title_patch: wad.Patch?
+  cached_inter_lump: I32
+  cached_inter_patch: wad.Patch?
+  splash_elapsed: F64
+  splash_done: Bool
+
+  def initialize(cfg: MenuConfig = default_menu_config())
+    @mode = AppMode.title
+    @prev_mode = AppMode.title
+    @cursor = 0
+    @config = cfg
+    @banner_msg = ""
+    @banner_tics = 0
+    @save_path = default_save_path()
+    @cached_title_lump = -2
+    @cached_title_patch = nil
+    @cached_inter_lump = -2
+    @cached_inter_patch = nil
+    @splash_elapsed = 0.0
+    @splash_done = true
+  end
+
+  def start_splash() -> Void
+    @splash_elapsed = 0.0
+    @splash_done = false
+  end
+
+  def is_splash_active() -> Bool
+    !@splash_done
+  end
+
+  def update_splash(dt: F64, skip_pressed: Bool) -> Bool
+    if @splash_done
+      return false
+    end
+    step = dt
+    if !(step > 0.0) step = 0.0 end
+    if step > 0.05 step = 0.05 end
+    @splash_elapsed += step
+
+    if skip_pressed and @splash_elapsed >= splash_skip_min_sec and @splash_elapsed < splash_hold_end_sec
+      @splash_elapsed = splash_hold_end_sec
+    end
+
+    if @splash_elapsed >= splash_total_sec
+      @splash_done = true
+      return false
+    end
+    true
+  end
+
+  def splash_bg_alpha() -> F64
+    if @splash_done return 0.0 end
+    if @splash_elapsed < splash_hold_end_sec return 1.0 end
+    1.0 - hlogo.splash_smoothstep((@splash_elapsed - splash_hold_end_sec) / (splash_total_sec - splash_hold_end_sec))
+  end
+
+  def splash_content_alpha() -> F64
+    if @splash_done return 0.0 end
+    if @splash_elapsed < splash_fade_in_sec
+      return hlogo.splash_smoothstep(@splash_elapsed / splash_fade_in_sec)
+    elsif @splash_elapsed < splash_hold_end_sec
+      return 1.0
+    end
+    1.0 - hlogo.splash_smoothstep((@splash_elapsed - splash_hold_end_sec) / (splash_total_sec - splash_hold_end_sec))
+  end
+
+  def splash_progress() -> F64
+    hlogo.splash_clamp01(@splash_elapsed / splash_hold_end_sec)
+  end
+
+  def set_banner(msg: String, tics: I32 = 105) -> Void
+    @banner_msg = msg
+    @banner_tics = tics
+  end
+
+  def tick_banner() -> Void
+    if @banner_tics > 0
+      @banner_tics -= 1
+      if @banner_tics <= 0
+        @banner_msg = ""
+      end
+    end
+  end
+
+  def open_mode(new_mode: AppMode) -> Void
+    @mode = new_mode
+    @cursor = 0
+  end
+
+  def item_count() -> I32
+    match @mode
+    when .title        5
+    when .paused       5
+    when .options      7
+    else               0
+    end
+  end
+
+  def adjust_option(dir: I32) -> MenuAction
+    cfg = @config
+    if @cursor == 0
+      idx = cfg.res_preset_idx + dir
+      if idx < -1 idx = 5 end
+      if idx > 5 idx = -1 end
+      cfg.res_preset_idx = idx
+      @config = cfg
+      return MenuAction.apply_resolution
+    elsif @cursor == 1
+      if dir >= 0
+        if cfg.render_scale_pct == 50
+          cfg.render_scale_pct = 75
+        elsif cfg.render_scale_pct == 75
+          cfg.render_scale_pct = 100
+        else
+          cfg.render_scale_pct = 50
+        end
+      else
+        if cfg.render_scale_pct == 100
+          cfg.render_scale_pct = 75
+        elsif cfg.render_scale_pct == 75
+          cfg.render_scale_pct = 50
+        else
+          cfg.render_scale_pct = 100
+        end
+      end
+      @config = cfg
+      return MenuAction.apply_resolution
+    elsif @cursor == 2
+      hm = cfg.hud_mode + dir
+      if hm < 0 hm = 2 end
+      if hm > 2 hm = 0 end
+      cfg.hud_mode = hm
+      @config = cfg
+      return MenuAction.none
+    elsif @cursor == 3
+      ns = cfg.mouse_sens + (dir.to_f32 * 0.1.to_f32)
+      if ns < 0.2.to_f32 ns = 0.2.to_f32 end
+      if ns > 3.0.to_f32 ns = 3.0.to_f32 end
+      cfg.mouse_sens = ns
+      @config = cfg
+      return MenuAction.none
+    elsif @cursor == 4
+      nv = cfg.sfx_volume + (dir.to_f32 * 0.1.to_f32)
+      if nv < 0.0.to_f32 nv = 0.0.to_f32 end
+      if nv > 1.0.to_f32 nv = 1.0.to_f32 end
+      cfg.sfx_volume = nv
+      @config = cfg
+      return MenuAction.none
+    elsif @cursor == 5
+      cfg.show_perf = !cfg.show_perf
+      @config = cfg
+      return MenuAction.none
+    elsif @cursor == 6
+      @mode = @prev_mode
+      @cursor = 0
+      return MenuAction.none
+    end
+    MenuAction.none
+  end
+
+  def handle_key(key: U8) -> MenuAction
+    is_up = key == winev.win_key_up or key == winev.win_key_w
+    is_down = key == winev.win_key_down or key == winev.win_key_s
+    is_left = key == winev.win_key_left or key == winev.win_key_a
+    is_right = key == winev.win_key_right or key == winev.win_key_d
+    is_select = key == winev.win_key_enter or key == winev.win_key_space
+    is_esc = key == winev.win_key_escape
+
+    match @mode
+    when .playing
+      if is_esc
+        @mode = AppMode.paused
+        @cursor = 0
+      end
+      return MenuAction.none
+    when .title
+      count: I32 = 5
+      if is_up
+        @cursor = (@cursor + count - 1) % count
+        return MenuAction.none
+      elsif is_down
+        @cursor = (@cursor + 1) % count
+        return MenuAction.none
+      elsif (is_left or is_right) and (@cursor == 0 or @cursor == 1)
+        cfg = @config
+        sk = cfg.skill
+        if is_left
+          sk -= 1
+          if sk < 1 sk = 5 end
+        else
+          sk += 1
+          if sk > 5 sk = 1 end
+        end
+        cfg.skill = sk
+        @config = cfg
+        return MenuAction.none
+      elsif is_select
+        if @cursor == 0
+          return MenuAction.start_new_game
+        elsif @cursor == 1
+          return MenuAction.start_procedural
+        elsif @cursor == 2
+          return MenuAction.load_game
+        elsif @cursor == 3
+          @prev_mode = AppMode.title
+          @mode = AppMode.options
+          @cursor = 0
+          return MenuAction.none
+        elsif @cursor == 4
+          return MenuAction.quit
+        end
+      end
+      return MenuAction.none
+    when .paused
+      count: I32 = 5
+      if is_esc
+        @mode = AppMode.playing
+        return MenuAction.resume
+      elsif is_up
+        @cursor = (@cursor + count - 1) % count
+        return MenuAction.none
+      elsif is_down
+        @cursor = (@cursor + 1) % count
+        return MenuAction.none
+      elsif is_select
+        if @cursor == 0
+          @mode = AppMode.playing
+          return MenuAction.resume
+        elsif @cursor == 1
+          return MenuAction.save_game
+        elsif @cursor == 2
+          return MenuAction.load_game
+        elsif @cursor == 3
+          @prev_mode = AppMode.paused
+          @mode = AppMode.options
+          @cursor = 0
+          return MenuAction.none
+        elsif @cursor == 4
+          return MenuAction.quit
+        end
+      end
+      return MenuAction.none
+    when .options
+      count: I32 = 7
+      if is_esc
+        @mode = @prev_mode
+        @cursor = 0
+        return MenuAction.none
+      elsif is_up
+        @cursor = (@cursor + count - 1) % count
+        return MenuAction.none
+      elsif is_down
+        @cursor = (@cursor + 1) % count
+        return MenuAction.none
+      elsif is_left
+        return self.adjust_option(-1)
+      elsif is_right or is_select
+        return self.adjust_option(1)
+      end
+      return MenuAction.none
+    when .intermission
+      if is_select
+        return MenuAction.next_level
+      elsif is_esc
+        @mode = AppMode.title
+        @cursor = 0
+      end
+      return MenuAction.none
+    when .dead_screen
+      if is_select
+        return MenuAction.start_new_game
+      elsif is_esc
+        @mode = AppMode.title
+        @cursor = 0
+      end
+      return MenuAction.none
+    end
+  end
+
+  def ensure_title_patch(arch: wad.WadArchive) -> wad.Patch?
+    lump = arch.find_lump("TITLEPIC")
+    if lump != @cached_title_lump
+      @cached_title_lump = lump
+      @cached_title_patch = nil
+      if lump >= 0
+        match arch.decode_patch(lump)
+        when .ok(p)
+          @cached_title_patch = p
+        when .err(_)
+        end
+      end
+    end
+    @cached_title_patch
+  end
+
+  def ensure_inter_patch(arch: wad.WadArchive) -> wad.Patch?
+    lump = arch.find_lump("INTERPIC")
+    if lump < 0
+      lump = arch.find_lump("WIMAP0")
+    end
+    if lump != @cached_inter_lump
+      @cached_inter_lump = lump
+      @cached_inter_patch = nil
+      if lump >= 0
+        match arch.decode_patch(lump)
+        when .ok(p)
+          @cached_inter_patch = p
+        when .err(_)
+        end
+      end
+    end
+    @cached_inter_patch
+  end
+
+  def draw_menu_items(
+    fb: Ptr[U32],
+    w: I32,
+    h: I32,
+    title: String,
+    items: Array[String],
+    footer: String
+  ) -> Void
+    sc = h / 220
+    if sc < 1 sc = 1 end
+    if sc > 8 sc = 8 end
+
+    title_sc = sc + 1
+    if h < 260 title_sc = sc end
+
+    row_h = 13 * sc
+    pad_x = 18 * sc
+    pad_y = 12 * sc
+
+    max_chars: I32 = title.len.to_i32 + 2
+    i: Usize = 0
+    while i < items.len
+      c = items[i].len.to_i32 + 4
+      if c > max_chars max_chars = c end
+      i += 1
+    end
+    if footer.len.to_i32 > max_chars
+      max_chars = footer.len.to_i32
+    end
+
+    box_w = max_chars * 6 * sc + pad_x * 2
+    if box_w > w - 12 * sc
+      box_w = w - 12 * sc
+    end
+    if box_w < 120 * sc and w >= 140 * sc
+      box_w = 120 * sc
+    end
+
+    header_h = 10 * title_sc + 8 * sc
+    footer_h: I32 = 0
+    if footer.len > 0
+      footer_h = 12 * sc
+    end
+    box_h = pad_y * 2 + header_h + items.len.to_i32 * row_h + footer_h
+    if box_h > h - 8 * sc
+      box_h = h - 8 * sc
+    end
+
+    box_x = (w - box_w) / 2
+    box_y = (h - box_h) / 2
+    cx = w / 2
+
+    draw_box_border(fb, w, h, box_x, box_y, box_w, box_h, sc, 0xFF10131A, 215, 0xFFB83028)
+    draw_centered_text(fb, w, h, cx, box_y + pad_y, title, title_sc, 0xFFFFD050)
+
+    list_y = box_y + pad_y + header_h
+    i = 0
+    while i < items.len
+      iy = list_y + i.to_i32 * row_h
+      selected = i.to_i32 == @cursor
+      if selected
+        rnd.rnd_draw_rect_argb(
+          fb, w, h,
+          box_x + 6 * sc,
+          iy - 2 * sc,
+          box_w - 12 * sc,
+          11 * sc,
+          0xFF8C1E1A,
+          210
+        )
+        # Sharp cursor marker squares on left/right of selection bar
+        mk = 4 * sc
+        rnd.rnd_draw_rect_argb(fb, w, h, box_x + 10 * sc, iy + sc, mk, mk, 0xFFFFE066, 255)
+        rnd.rnd_draw_rect_argb(fb, w, h, box_x + box_w - 10 * sc - mk, iy + sc, mk, mk, 0xFFFFE066, 255)
+        draw_centered_text(fb, w, h, cx, iy, items[i], sc, 0xFFFFFFFF)
+      else
+        draw_centered_text(fb, w, h, cx, iy, items[i], sc, 0xFFC8D0DC)
+      end
+      i += 1
+    end
+
+    if footer.len > 0
+      fy = box_y + box_h - pad_y - 7 * sc
+      fsc = sc
+      if footer.len.to_i32 * 6 * fsc > box_w - 8 * sc and fsc > 1
+        fsc = fsc - 1
+      end
+      draw_centered_text(fb, w, h, cx, fy, footer, fsc, 0xFF98A8B8)
+    end
+  end
+
+  def render_title_screen(fb: Ptr[U32], w: I32, h: I32, arch: wad.WadArchive) -> Void
+    tp = self.ensure_title_patch(arch)
+    if tp != nil
+      blit_patch_fill_argb(fb, w, h, arch, tp)
+    else
+      draw_dark_gradient(fb, w, h, 38, 12, 14, 10, 12, 18)
+    end
+    items = Array[String].new()
+    items.push("NEW GAME")
+    items.push("ENDLESS PROCEDURAL")
+    items.push("LOAD GAME")
+    items.push("OPTIONS")
+    items.push("QUIT")
+    footer = "SKILL: #{skill_label(@config.skill)}  RES: #{preset_label(@config.res_preset_idx)}"
+    self.draw_menu_items(fb, w, h, "REDOUBT", items, footer)
+  end
+
+  def render_overlay(fb: Ptr[U32], w: I32, h: I32, arch: wad.WadArchive, world: wld.WorldState?) -> Void
+    if w <= 0 or h <= 0
+      return
+    end
+
+    sc = h / 220
+    if sc < 1 sc = 1 end
+    if sc > 8 sc = 8 end
+
+    match @mode
+    when .playing
+      return
+    when .title
+      if !@splash_done
+        bg_a = self.splash_bg_alpha()
+        if bg_a < 0.995
+          self.render_title_screen(fb, w, h, arch)
+        end
+        hlogo.render_startup_splash(fb, w, h, bg_a, self.splash_content_alpha(), self.splash_progress())
+        return
+      end
+      self.render_title_screen(fb, w, h, arch)
+    when .paused
+      dim_framebuffer_half(fb, w, h)
+      items = Array[String].new()
+      items.push("RESUME")
+      items.push("SAVE GAME")
+      items.push("LOAD GAME")
+      items.push("OPTIONS")
+      items.push("QUIT")
+      self.draw_menu_items(fb, w, h, "PAUSED", items, "ESC TO RESUME")
+    when .options
+      if @prev_mode == AppMode.title
+        tp = self.ensure_title_patch(arch)
+        if tp != nil
+          blit_patch_fill_argb(fb, w, h, arch, tp)
+        else
+          draw_dark_gradient(fb, w, h, 30, 12, 16, 10, 12, 18)
+        end
+      end
+      dim_framebuffer_half(fb, w, h)
+      perf_str = "OFF"
+      if @config.show_perf perf_str = "ON" end
+      vol_pct = (@config.sfx_volume.to_f64 * 100.0 + 0.5).to_i32
+      items = Array[String].new()
+      items.push("RESOLUTION: #{preset_label(@config.res_preset_idx)}")
+      items.push("RENDER SCALE: #{@config.render_scale_pct}%")
+      items.push("HUD STYLE: #{hud_mode_label(@config.hud_mode)}")
+      items.push("MOUSE SENS: #{format_fixed_tenth(@config.mouse_sens)}")
+      items.push("SFX VOLUME: #{vol_pct}%")
+      items.push("PERF HUD: #{perf_str}")
+      items.push("BACK")
+      self.draw_menu_items(fb, w, h, "OPTIONS", items, "LEFT/RIGHT ADJUST  ESC BACK")
+    when .intermission
+      ip = self.ensure_inter_patch(arch)
+      if ip != nil
+        blit_patch_fill_argb(fb, w, h, arch, ip)
+      else
+        draw_dark_gradient(fb, w, h, 20, 26, 38, 10, 12, 18)
+      end
+
+      kills_pct: I32 = 100
+      items_pct: I32 = 100
+      secrets_pct: I32 = 100
+      time_str = "00:00"
+      title = "LEVEL COMPLETE"
+      if world != nil
+        wref: wld.WorldState = world
+        title = "#{wref.map.name} COMPLETE"
+        kills_pct = compute_pct(wref.player.kills, wref.player.total_kills)
+        items_pct = compute_pct(wref.player.items, wref.player.total_items)
+        secrets_pct = compute_pct(wref.player.secrets, wref.player.total_secrets)
+        time_str = format_time_mmss(wref.player.level_tics)
+      end
+
+      box_w = 210 * sc
+      if box_w > w - 12 * sc box_w = w - 12 * sc end
+      box_h = 112 * sc
+      if box_h > h - 10 * sc box_h = h - 10 * sc end
+      bx = (w - box_w) / 2
+      by = (h - box_h) / 2
+      cx = w / 2
+
+      draw_box_border(fb, w, h, bx, by, box_w, box_h, sc, 0xFF0E131D, 220, 0xFFD8A030)
+      draw_centered_text(fb, w, h, cx, by + 10 * sc, title, sc + 1, 0xFFFFD85A)
+      draw_centered_text(fb, w, h, cx, by + 32 * sc, "KILLS:   #{kills_pct}%", sc, 0xFFE8F0F8)
+      draw_centered_text(fb, w, h, cx, by + 46 * sc, "ITEMS:   #{items_pct}%", sc, 0xFFE8F0F8)
+      draw_centered_text(fb, w, h, cx, by + 60 * sc, "SECRETS: #{secrets_pct}%", sc, 0xFFE8F0F8)
+      draw_centered_text(fb, w, h, cx, by + 74 * sc, "TIME:    #{time_str}", sc, 0xFF88E8A8)
+      draw_centered_text(fb, w, h, cx, by + 94 * sc, "PRESS ENTER FOR NEXT LEVEL", sc, 0xFFFFC840)
+    when .dead_screen
+      tint_framebuffer_red(fb, w, h)
+      box_w = 248 * sc
+      if box_w > w - 10 * sc box_w = w - 10 * sc end
+      box_h = 56 * sc
+      if box_h > h - 10 * sc box_h = h - 10 * sc end
+      bx = (w - box_w) / 2
+      by = (h - box_h) / 2
+      cx = w / 2
+
+      draw_box_border(fb, w, h, bx, by, box_w, box_h, sc, 0xFF1A0808, 225, 0xFFFF3830)
+      draw_centered_text(fb, w, h, cx, by + 10 * sc, "YOU DIED", sc + 1, 0xFFFF4840)
+      fsc = sc
+      prompt_txt = "ENTER TO RESTART - ESC FOR MENU"
+      if prompt_txt.len.to_i32 * 6 * fsc > box_w - 8 * sc and fsc > 1
+        fsc = fsc - 1
+      end
+      draw_centered_text(fb, w, h, cx, by + 34 * sc, prompt_txt, fsc, 0xFFF0D8D8)
+    end
+
+    if @banner_msg.len > 0 and @banner_tics > 0
+      bw = @banner_msg.len.to_i32 * 6 * sc + 12 * sc
+      bx = (w - bw) / 2
+      by = 8 * sc
+      rnd.rnd_draw_rect_argb(fb, w, h, bx, by, bw, 13 * sc, 0xFF0A0D14, 210)
+      draw_centered_text(fb, w, h, w / 2, by + 3 * sc, @banner_msg, sc, 0xFFFFE478)
+    end
+  end
+end
+
+# --- Universal Runtime Config & Save Paths (Zero Hardcoded User Paths) ---
+
+def menu_substr(s: String, start: Usize, end_idx: Usize) -> String
+  if start >= end_idx or start >= s.len
+    return ""
+  end
+  e = end_idx
+  if e > s.len e = s.len end
+  out = Array[U8].new()
+  i = start
+  while i < e
+    out.push(s[i])
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def ensure_dir_tree(dir: String) -> Void
+  if dir.len == 0 or dir == "." or dir == "/"
+    return
+  end
+  if fs.is_dir(dir)
+    return
+  end
+  i: Usize = 0
+  while i < dir.len
+    if dir[i] == 47 and i > 0 # '/'
+      prefix = menu_substr(dir, 0, i)
+      if !fs.is_dir(prefix)
+        _ = fs.mkdir(prefix)
+      end
+    end
+    i += 1
+  end
+  if !fs.is_dir(dir)
+    _ = fs.mkdir(dir)
+  end
+end
+
+def parent_dir_of(path: String) -> String
+  last: I64 = -1
+  i: Usize = 0
+  while i < path.len
+    if path[i] == 47 or path[i] == 92 # '/' or '\'
+      last = i.to_i64
+    end
+    i += 1
+  end
+  if last <= 0
+    return ""
+  end
+  menu_substr(path, 0, last.to_usize)
+end
+
+def default_config_path() -> String
+  xdg_opt = env.get("XDG_CONFIG_HOME")
+  if xdg_opt != nil
+    xdg: String = xdg_opt
+    if xdg.len > 0
+      return "#{xdg}/redoubt/config.ini"
+    end
+  end
+  home_opt = env.get("HOME")
+  if home_opt != nil
+    home: String = home_opt
+    if home.len > 0
+      return "#{home}/.config/redoubt/config.ini"
+    end
+  end
+  appdata_opt = env.get("APPDATA")
+  if appdata_opt != nil
+    appdata: String = appdata_opt
+    if appdata.len > 0
+      return "#{appdata}/redoubt/config.ini"
+    end
+  end
+  "redoubt_config.ini"
+end
+
+def default_save_path() -> String
+  xdg_opt = env.get("XDG_DATA_HOME")
+  if xdg_opt != nil
+    xdg: String = xdg_opt
+    if xdg.len > 0
+      return "#{xdg}/redoubt/save.rds"
+    end
+  end
+  home_opt = env.get("HOME")
+  if home_opt != nil
+    home: String = home_opt
+    if home.len > 0
+      return "#{home}/.local/share/redoubt/save.rds"
+    end
+  end
+  appdata_opt = env.get("APPDATA")
+  if appdata_opt != nil
+    appdata: String = appdata_opt
+    if appdata.len > 0
+      return "#{appdata}/redoubt/save.rds"
+    end
+  end
+  "redoubt_save.rds"
+end
+
+def save_meta_path(save_path: String) -> String
+  "#{save_path}.meta"
+end
+
+def parse_i64_trimmed(s: String) -> I64?
+  t = str.trim(s)
+  if t.len == 0
+    return nil
+  end
+  neg = false
+  i: Usize = 0
+  if t[0] == 45 # '-'
+    neg = true
+    i = 1
+  elsif t[0] == 43 # '+'
+    i = 1
+  end
+  if i >= t.len
+    return nil
+  end
+  acc: I64 = 0
+  while i < t.len
+    b = t[i]
+    if b < 48 or b > 57
+      return nil
+    end
+    d = (b - 48).to_i64
+    if acc > 922337203685477580
+      return nil
+    end
+    acc = acc * 10 + d
+    i += 1
+  end
+  if neg
+    return -acc
+  end
+  acc
+end
+
+def parse_u64_trimmed(s: String) -> U64?
+  t = str.trim(s)
+  if t.len == 0
+    return nil
+  end
+  acc: U64 = 0
+  i: Usize = 0
+  while i < t.len
+    b = t[i]
+    if b < 48 or b > 57
+      return nil
+    end
+    d = (b - 48).to_u64
+    if acc > 1844674407370955161.to_u64
+      return nil
+    end
+    acc = acc * 10.to_u64 + d
+    i += 1
+  end
+  acc
+end
+
+def save_config_file(cfg: MenuConfig, path: String) -> Bool
+  if path.len == 0
+    return false
+  end
+  pdir = parent_dir_of(path)
+  if pdir.len > 0
+    ensure_dir_tree(pdir)
+  end
+  sens_x10 = (cfg.mouse_sens.to_f64 * 10.0 + 0.5).to_i32
+  vol_x10 = (cfg.sfx_volume.to_f64 * 10.0 + 0.5).to_i32
+  perf_i: I32 = 0
+  if cfg.show_perf perf_i = 1 end
+  content = "mouse_sens_x10=#{sens_x10}\nres_preset_idx=#{cfg.res_preset_idx}\nrender_scale_pct=#{cfg.render_scale_pct}\nhud_mode=#{cfg.hud_mode}\nsfx_volume_x10=#{vol_x10}\nskill=#{cfg.skill}\nepisode=#{cfg.episode}\nshow_perf=#{perf_i}\n"
+  fs.write_file(path, content)
+end
+
+def load_config_file(path: String, fallback: MenuConfig) -> MenuConfig
+  cfg = fallback
+  if path.len == 0
+    return cfg
+  end
+  text_opt = fs.read_file(path)
+  if text_opt == nil
+    return cfg
+  end
+  text: String = text_opt
+  lines = str.split(text, 10)
+  i: Usize = 0
+  while i < lines.len
+    line = str.trim(lines[i])
+    if line.len > 0 and line[0] != 35 # '#'
+      eq_opt = str.index_of(line, "=")
+      if eq_opt != nil
+        eq: Usize = eq_opt
+        key = str.trim(menu_substr(line, 0, eq))
+        val = str.trim(menu_substr(line, eq + 1, line.len))
+        num_opt = parse_i64_trimmed(val)
+        if num_opt != nil
+          v = num_opt.to_i32
+          if key == "mouse_sens_x10"
+            if v < 2 v = 2 end
+            if v > 30 v = 30 end
+            cfg.mouse_sens = (v.to_f64 / 10.0).to_f32
+          elsif key == "res_preset_idx"
+            if v < -1 v = -1 end
+            if v > 5 v = 5 end
+            cfg.res_preset_idx = v
+          elsif key == "render_scale_pct"
+            if v <= 62
+              cfg.render_scale_pct = 50
+            elsif v <= 87
+              cfg.render_scale_pct = 75
+            else
+              cfg.render_scale_pct = 100
+            end
+          elsif key == "hud_mode"
+            if v < 0 v = 0 end
+            if v > 2 v = 2 end
+            cfg.hud_mode = v
+          elsif key == "sfx_volume_x10"
+            if v < 0 v = 0 end
+            if v > 10 v = 10 end
+            cfg.sfx_volume = (v.to_f64 / 10.0).to_f32
+          elsif key == "skill"
+            if v < 1 v = 1 end
+            if v > 5 v = 5 end
+            cfg.skill = v
+          elsif key == "episode"
+            if v < 1 v = 1 end
+            if v > 4 v = 4 end
+            cfg.episode = v
+          elsif key == "show_perf"
+            cfg.show_perf = v != 0
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  cfg
+end
+
+struct SaveMeta
+  map_name: String
+  procedural: Bool
+  proc_seed: U64
+  proc_floor: I32
+  skill: I32
+end
+
+def save_meta_file(meta: SaveMeta, path: String) -> Bool
+  if path.len == 0
+    return false
+  end
+  pdir = parent_dir_of(path)
+  if pdir.len > 0
+    ensure_dir_tree(pdir)
+  end
+  proc_i: I32 = 0
+  if meta.procedural proc_i = 1 end
+  content = "map=#{meta.map_name}\nprocedural=#{proc_i}\nproc_seed=#{meta.proc_seed}\nproc_floor=#{meta.proc_floor}\nskill=#{meta.skill}\n"
+  fs.write_file(path, content)
+end
+
+def load_save_meta(path: String) -> SaveMeta?
+  if path.len == 0
+    return nil
+  end
+  text_opt = fs.read_file(path)
+  if text_opt == nil
+    return nil
+  end
+  text: String = text_opt
+  map_name = ""
+  procedural = false
+  proc_seed: U64 = 0
+  proc_floor: I32 = 1
+  skill: I32 = 3
+  lines = str.split(text, 10)
+  i: Usize = 0
+  while i < lines.len
+    line = str.trim(lines[i])
+    if line.len > 0 and line[0] != 35
+      eq_opt = str.index_of(line, "=")
+      if eq_opt != nil
+        eq: Usize = eq_opt
+        key = str.trim(menu_substr(line, 0, eq))
+        val = str.trim(menu_substr(line, eq + 1, line.len))
+        if key == "map"
+          map_name = wad.normalize_lump_name(val)
+        elsif key == "procedural"
+          n = parse_i64_trimmed(val)
+          if n != nil procedural = n != 0 end
+        elsif key == "proc_seed"
+          u = parse_u64_trimmed(val)
+          if u != nil proc_seed = u end
+        elsif key == "proc_floor"
+          n = parse_i64_trimmed(val)
+          if n != nil
+            pf = n.to_i32
+            if pf < 1 pf = 1 end
+            proc_floor = pf
+          end
+        elsif key == "skill"
+          n = parse_i64_trimmed(val)
+          if n != nil
+            sk = n.to_i32
+            if sk < 1 sk = 1 end
+            if sk > 5 sk = 5 end
+            skill = sk
+          end
+        end
+      end
+    end
+    i += 1
+  end
+  if map_name.len == 0 and !procedural
+    return nil
+  end
+  SaveMeta {
+    map_name: map_name,
+    procedural: procedural,
+    proc_seed: proc_seed,
+    proc_floor: proc_floor,
+    skill: skill
+  }
+end
+
+# --- Binary Save / Load File Helpers ---
+
+def save_world_file(world: wld.WorldState, path: String) -> res.Result[Bool, String]
+  if path.len == 0
+    return res.Result[Bool, String].err("empty save file path")
+  end
+  pdir = parent_dir_of(path)
+  if pdir.len > 0
+    ensure_dir_tree(pdir)
+  end
+  bytes = world.save_snapshot_bytes()
+  if bytes.len == 0
+    return res.Result[Bool, String].err("empty snapshot payload")
+  end
+  buf_opt = omem.osm_mem_malloc(bytes.len)
+  if buf_opt == nil
+    return res.Result[Bool, String].err("failed to allocate save buffer")
+  end
+  buf: Ptr[U8] = buf_opt
+  i: Usize = 0
+  while i < bytes.len
+    buf[i] = bytes[i]
+    i += 1
+  end
+  ok = opng.osmium_h_write_file_bytes(path.cstr, buf, bytes.len) != 0
+  omem.osm_mem_free(buf_opt)
+  if !ok
+    return res.Result[Bool, String].err("failed to write save file '#{path}'")
+  end
+  res.Result[Bool, String].ok(true)
+end
+
+def load_world_file(world: wld.WorldState, path: String) -> res.Result[Bool, String]
+  if path.len == 0
+    return res.Result[Bool, String].err("empty save file path")
+  end
+  raw: Ptr[U8]? = nil
+  raw_len: Usize = 0
+  if opng.osmium_h_read_file_bytes(path.cstr, &raw, &raw_len) == 0
+    return res.Result[Bool, String].err("failed to read save file '#{path}'")
+  end
+  if raw == nil or raw_len == 0
+    opng.osmium_h_png_free(raw)
+    return res.Result[Bool, String].err("save file '#{path}' is empty")
+  end
+  p: Ptr[U8] = raw
+  arr = Array[U8].new()
+  i: Usize = 0
+  while i < raw_len
+    arr.push(p[i])
+    i += 1
+  end
+  opng.osmium_h_png_free(raw)
+  world.load_snapshot_bytes(arr.as_slice)
+end
+
+# --- WorldState -> Renderer Frame Bridge Helpers ---
+
+def resolve_projectile_sprite_lump(proj: wld.Projectile, arch: wad.WadArchive) -> I32
+  pfx = proj.sprite_prefix
+  if pfx.len > 0
+    idx = arch.find_sprite_lump("#{pfx}A0")
+    if idx >= 0 return idx end
+    idx2 = arch.find_sprite_lump("#{pfx}A1")
+    if idx2 >= 0 return idx2 end
+  end
+  if proj.is_rocket
+    idx = arch.find_sprite_lump("MISLA0")
+    if idx >= 0 return idx end
+    idx2 = arch.find_sprite_lump("MISLA1")
+    if idx2 >= 0 return idx2 end
+  elsif proj.is_plasma
+    idx = arch.find_sprite_lump("PLSSA0")
+    if idx >= 0 return idx end
+  end
+  idx_b = arch.find_sprite_lump("BAL1A0")
+  if idx_b >= 0 return idx_b end
+  arch.find_sprite_lump("TROOA0")
+end
+
+def build_camera_view(world: wld.WorldState, render_h: I32) -> rt.CameraView
+  p = world.player
+  fixed_cm: I32 = -1
+  if p.invuln_tics > 0
+    if p.invuln_tics > 128 or ((p.invuln_tics >> 3) & 1) == 0
+      fixed_cm = 32
+    end
+  end
+  scaled_pitch = (p.pitch_px * render_h) / 360
+  rt.CameraView {
+    x: p.x,
+    y: p.y,
+    z: p.view_z,
+    angle: p.angle,
+    pitch_px: scaled_pitch,
+    extra_light: world.extra_light,
+    palette_idx: world.current_palette_idx(),
+    fixed_colormap: fixed_cm
+  }
+end
+
+def build_sprite_items(world: wld.WorldState, arch: wad.WadArchive) -> Array[rt.SpriteRenderItem]
+  out = Array[rt.SpriteRenderItem].new()
+  i: Usize = 0
+  while i < world.actors.len
+    ac = world.actors[i]
+    if ac.state != wld.ActorState.removed
+      lump = wld.resolve_actor_sprite_lump(ac, arch)
+      if lump >= 0
+        light: I32 = 160
+        if wld.actor_is_fullbright(ac)
+          light = 255
+        else
+          sec = world.map.sector_at(ac.x, ac.y)
+          if sec >= 0 and sec.to_usize < world.map.sectors.len
+            light = world.map.sectors[sec.to_usize].light_level
+          end
+        end
+        out.push(rt.make_sprite_item(ac.x, ac.y, ac.z, lump, light))
+      end
+    end
+    i += 1
+  end
+
+  pi: Usize = 0
+  while pi < world.projectiles.len
+    pr = world.projectiles[pi]
+    if pr.active
+      plump = resolve_projectile_sprite_lump(pr, arch)
+      if plump >= 0
+        out.push(rt.make_sprite_item(pr.x, pr.y, pr.z, plump, 255))
+      end
+    end
+    pi += 1
+  end
+
+  ei: Usize = 0
+  while ei < world.effects.len
+    eff = world.effects[ei]
+    if eff.active
+      elump = arch.find_sprite_lump(wld.effect_sprite_name(eff))
+      if elump >= 0
+        elight: I32 = 160
+        if !eff.is_blood and eff.frame == 0
+          elight = 255
+        else
+          esec = world.map.sector_at(eff.x, eff.y)
+          if esec >= 0 and esec.to_usize < world.map.sectors.len
+            elight = world.map.sectors[esec.to_usize].light_level
+          end
+        end
+        out.push(rt.make_sprite_item(eff.x, eff.y, eff.z, elump, elight))
+      end
+    end
+    ei += 1
+  end
+  out
+end
+
+def build_hud_view(
+  world: wld.WorldState,
+  arch: wad.WadArchive,
+  cfg: MenuConfig,
+  fps: I32,
+  frame_ms_x10: I32,
+  banner_msg: String
+) -> rt.HudView
+  p = world.player
+  ammo_val = world.current_ammo()
+  if ammo_val < 0 ammo_val = 0 end
+
+  w_name = world.current_weapon_sprite_name()
+  w_lump = arch.find_sprite_lump(w_name)
+  f_name = world.current_flash_sprite_name()
+  f_lump: I32 = -1
+  if f_name.len > 0
+    f_lump = arch.find_sprite_lump(f_name)
+  end
+
+  bob_x = (math.cos_f64(p.bob_phase * 0.5) * p.bob_amp * 2.0).to_i32
+  bob_y = (math.abs_f64(math.sin_f64(p.bob_phase * 0.5)) * p.bob_amp * 1.5).to_i32
+  if p.dead
+    bob_y = 64
+  end
+
+  msg = banner_msg
+  if msg.len == 0 and p.message_tics > 0
+    msg = p.status_message
+  end
+
+  rt.HudView {
+    health: p.health,
+    armor: p.armor,
+    ammo: ammo_val,
+    max_ammo: world.current_max_ammo(),
+    weapon_lump: w_lump,
+    flash_lump: f_lump,
+    weapon_bob_x: bob_x,
+    weapon_bob_y: bob_y,
+    has_blue_key: p.has_blue_key,
+    has_yellow_key: p.has_yellow_key,
+    has_red_key: p.has_red_key,
+    hud_mode: cfg.hud_mode,
+    message: msg,
+    fps: fps,
+    show_perf: cfg.show_perf,
+    frame_ms_x10: frame_ms_x10,
+    boss_active: world.boss_is_engaged(),
+    boss_hp: world.boss_hp(),
+    boss_max_hp: world.boss_max_hp(),
+    boss_name: world.active_boss_name()
+  }
+end

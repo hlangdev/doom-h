@@ -1,0 +1,2997 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Dynamic-resolution Hor+ widescreen @[nogc] software BSP, visplane,
+# sprite, PSprite weapon, and HUD rasterizer (160x100 up to 3840x2160 4K).
+
+import "std/math" as math
+import "osmium/hal_mem" as omem
+import "osmium/png_codec" as opng
+import "osmium/job_system" as ojobs
+import "fixed" as fx
+import "wad" as wad
+import "map" as mapmod
+import "render_types" as rt
+
+extern "C" def rnd_memcpy(dst: Ptr[U8], src: Ptr[U8], n: Usize) -> Ptr[U8] = "memcpy"
+
+const max_visplanes: I32 = 128
+const max_masked_segs: I32 = 256
+const max_portal_clips: I32 = 256
+const max_vis_sprites: I32 = 512
+const max_bsp_depth: I32 = 256
+const parallel_blit_min_pixels: I32 = 1920 * 1080
+const near_clip_z: F64 = 1.0
+
+struct Visplane
+  height: F64
+  flat_idx: I32
+  light_level: I32
+  is_sky: Bool
+  min_x: I32
+  max_x: I32
+end
+
+struct MaskedSeg
+  x_start: I32
+  x_end: I32
+  sx1_f: F64
+  inv_z1: F64
+  d_inv_z: F64
+  u_over_z1: F64
+  d_u_over_z: F64
+  tex_idx: I32
+  tex_top_world: F64
+  y_off: F64
+  open_top_world: F64
+  open_bot_world: F64
+  light_level: I32
+  sort_depth: F64
+end
+
+struct PortalClip
+  x_start: I32
+  x_end: I32
+  sx1_f: F64
+  inv_z1: F64
+  d_inv_z: F64
+  open_top_world: F64
+  open_bot_world: F64
+  min_depth: F64
+end
+
+struct VisSprite
+  cache_idx: I32
+  depth: F64
+  x1: I32
+  x2: I32
+  y1: I32
+  y2: I32
+  u_start: F64
+  du_dx: F64
+  v_start: F64
+  dv_dy: F64
+  flip_x: Bool
+  light_level: I32
+end
+
+struct DrawOrderEntry
+  kind: I32
+  idx: I32
+  depth: F64
+end
+
+struct CachedPatch
+  lump_idx: I32
+  lump_size: Usize
+  lump_name: String
+  patch: wad.Patch
+end
+
+@[repr(C)]
+struct PaletteBlitCtx
+  src_idx: Ptr[U8]
+  dst_argb: Ptr[U32]
+  pal: Ptr[U32]
+  width: U32
+end
+
+@[nogc]
+def palette_blit_rows_cb(user: Ptr[Void]?, beg: U32, end_i: U32) -> Void
+  if user == nil
+    return
+  end
+  ctx = bitcast[Ptr[PaletteBlitCtx]](user)
+  w = ctx.width.to_usize
+  y = beg.to_usize
+  y_end = end_i.to_usize
+  while y < y_end
+    row_off = y * w
+    x: Usize = 0
+    while x < w
+      px = ctx.src_idx[row_off + x]
+      ctx.dst_argb[row_off + x] = ctx.pal[px.to_usize]
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def rnd_floor_i32(v: F64) -> I32
+  if !(v >= -1000000.0)
+    return -1000000
+  end
+  if v > 1000000.0
+    return 1000000
+  end
+  i = v.to_i32
+  if v < i.to_f64
+    return i - 1
+  end
+  i
+end
+
+@[nogc]
+def rnd_ceil_i32(v: F64) -> I32
+  if !(v >= -1000000.0)
+    return -1000000
+  end
+  if v > 1000000.0
+    return 1000000
+  end
+  i = v.to_i32
+  if v > i.to_f64
+    return i + 1
+  end
+  i
+end
+
+@[nogc]
+def rnd_wrap_mod(val: I32, m: I32) -> I32
+  if m <= 0
+    return 0
+  end
+  r = val % m
+  if r < 0
+    r += m
+  end
+  r
+end
+
+@[nogc]
+def rnd_colormap_for_light(light_level: I32, extra_light: I32, fixed_cm: I32, depth: F64) -> I32
+  if fixed_cm >= 0
+    if fixed_cm > 33
+      return 33
+    end
+    return fixed_cm
+  end
+  eff = light_level + extra_light * 16
+  if eff < 0 eff = 0 end
+  if eff > 255 eff = 255 end
+  base_cm = 31 - (eff >> 3)
+  dist_fade = (depth / 48.0).to_i32
+  if dist_fade < 0 dist_fade = 0 end
+  if dist_fade > 16 dist_fade = 16 end
+  cm = base_cm + dist_fade
+  if cm < 0 cm = 0 end
+  if cm > 31 cm = 31 end
+  cm
+end
+
+@[nogc]
+def rnd_blend_argb(dst: U32, src: U32, alpha: U32) -> U32
+  inv = 255 - alpha
+  dr = (dst >> 16) & 0xFF
+  dg = (dst >> 8) & 0xFF
+  db = dst & 0xFF
+  sr = (src >> 16) & 0xFF
+  sg = (src >> 8) & 0xFF
+  sb = src & 0xFF
+  r = (dr * inv + sr * alpha) / 255
+  g = (dg * inv + sg * alpha) / 255
+  b = (db * inv + sb * alpha) / 255
+  0xFF000000 | (r << 16) | (g << 8) | b
+end
+
+# Compact 5x7 uppercase ASCII bitmap font (each row is 5 bits, MSB = left).
+@[nogc]
+def rnd_font_row(ch_in: U8, row: I32) -> U8
+  if row < 0 or row >= 7
+    return 0
+  end
+  ch = ch_in
+  if ch >= 97 and ch <= 122
+    ch = ch - 32
+  end
+  # Digits 0-9
+  if ch == 48 # '0'
+    r: StaticArray[U8, 7] = [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E]
+    return r[row.to_usize]
+  elsif ch == 49 # '1'
+    r: StaticArray[U8, 7] = [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E]
+    return r[row.to_usize]
+  elsif ch == 50 # '2'
+    r: StaticArray[U8, 7] = [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F]
+    return r[row.to_usize]
+  elsif ch == 51 # '3'
+    r: StaticArray[U8, 7] = [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E]
+    return r[row.to_usize]
+  elsif ch == 52 # '4'
+    r: StaticArray[U8, 7] = [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02]
+    return r[row.to_usize]
+  elsif ch == 53 # '5'
+    r: StaticArray[U8, 7] = [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E]
+    return r[row.to_usize]
+  elsif ch == 54 # '6'
+    r: StaticArray[U8, 7] = [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E]
+    return r[row.to_usize]
+  elsif ch == 55 # '7'
+    r: StaticArray[U8, 7] = [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08]
+    return r[row.to_usize]
+  elsif ch == 56 # '8'
+    r: StaticArray[U8, 7] = [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E]
+    return r[row.to_usize]
+  elsif ch == 57 # '9'
+    r: StaticArray[U8, 7] = [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C]
+    return r[row.to_usize]
+  # Uppercase A-Z
+  elsif ch == 65 # 'A'
+    r: StaticArray[U8, 7] = [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]
+    return r[row.to_usize]
+  elsif ch == 66 # 'B'
+    r: StaticArray[U8, 7] = [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E]
+    return r[row.to_usize]
+  elsif ch == 67 # 'C'
+    r: StaticArray[U8, 7] = [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E]
+    return r[row.to_usize]
+  elsif ch == 68 # 'D'
+    r: StaticArray[U8, 7] = [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C]
+    return r[row.to_usize]
+  elsif ch == 69 # 'E'
+    r: StaticArray[U8, 7] = [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F]
+    return r[row.to_usize]
+  elsif ch == 70 # 'F'
+    r: StaticArray[U8, 7] = [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10]
+    return r[row.to_usize]
+  elsif ch == 71 # 'G'
+    r: StaticArray[U8, 7] = [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F]
+    return r[row.to_usize]
+  elsif ch == 72 # 'H'
+    r: StaticArray[U8, 7] = [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11]
+    return r[row.to_usize]
+  elsif ch == 73 # 'I'
+    r: StaticArray[U8, 7] = [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E]
+    return r[row.to_usize]
+  elsif ch == 74 # 'J'
+    r: StaticArray[U8, 7] = [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C]
+    return r[row.to_usize]
+  elsif ch == 75 # 'K'
+    r: StaticArray[U8, 7] = [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11]
+    return r[row.to_usize]
+  elsif ch == 76 # 'L'
+    r: StaticArray[U8, 7] = [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F]
+    return r[row.to_usize]
+  elsif ch == 77 # 'M'
+    r: StaticArray[U8, 7] = [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11]
+    return r[row.to_usize]
+  elsif ch == 78 # 'N'
+    r: StaticArray[U8, 7] = [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11]
+    return r[row.to_usize]
+  elsif ch == 79 # 'O'
+    r: StaticArray[U8, 7] = [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]
+    return r[row.to_usize]
+  elsif ch == 80 # 'P'
+    r: StaticArray[U8, 7] = [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10]
+    return r[row.to_usize]
+  elsif ch == 81 # 'Q'
+    r: StaticArray[U8, 7] = [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D]
+    return r[row.to_usize]
+  elsif ch == 82 # 'R'
+    r: StaticArray[U8, 7] = [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11]
+    return r[row.to_usize]
+  elsif ch == 83 # 'S'
+    r: StaticArray[U8, 7] = [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E]
+    return r[row.to_usize]
+  elsif ch == 84 # 'T'
+    r: StaticArray[U8, 7] = [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04]
+    return r[row.to_usize]
+  elsif ch == 85 # 'U'
+    r: StaticArray[U8, 7] = [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E]
+    return r[row.to_usize]
+  elsif ch == 86 # 'V'
+    r: StaticArray[U8, 7] = [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04]
+    return r[row.to_usize]
+  elsif ch == 87 # 'W'
+    r: StaticArray[U8, 7] = [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11]
+    return r[row.to_usize]
+  elsif ch == 88 # 'X'
+    r: StaticArray[U8, 7] = [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11]
+    return r[row.to_usize]
+  elsif ch == 89 # 'Y'
+    r: StaticArray[U8, 7] = [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04]
+    return r[row.to_usize]
+  elsif ch == 90 # 'Z'
+    r: StaticArray[U8, 7] = [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F]
+    return r[row.to_usize]
+  elsif ch == 58 # ':'
+    r: StaticArray[U8, 7] = [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00]
+    return r[row.to_usize]
+  elsif ch == 46 # '.'
+    r: StaticArray[U8, 7] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x06]
+    return r[row.to_usize]
+  elsif ch == 47 # '/'
+    r: StaticArray[U8, 7] = [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10]
+    return r[row.to_usize]
+  elsif ch == 37 # '%'
+    r: StaticArray[U8, 7] = [0x19, 0x19, 0x02, 0x04, 0x08, 0x13, 0x13]
+    return r[row.to_usize]
+  elsif ch == 45 # '-'
+    r: StaticArray[U8, 7] = [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00]
+    return r[row.to_usize]
+  elsif ch == 43 # '+'
+    r: StaticArray[U8, 7] = [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00]
+    return r[row.to_usize]
+  elsif ch == 33 # '!'
+    r: StaticArray[U8, 7] = [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04]
+    return r[row.to_usize]
+  elsif ch == 40 # '('
+    r: StaticArray[U8, 7] = [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02]
+    return r[row.to_usize]
+  elsif ch == 41 # ')'
+    r: StaticArray[U8, 7] = [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08]
+    return r[row.to_usize]
+  end
+  0
+end
+
+@[nogc]
+def rnd_draw_rect_argb(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  x0: I32,
+  y0: I32,
+  rw: I32,
+  rh: I32,
+  color: U32,
+  alpha: U32
+) -> Void
+  cx0 = x0
+  cy0 = y0
+  cx1 = x0 + rw
+  cy1 = y0 + rh
+  if cx0 < 0 cx0 = 0 end
+  if cy0 < 0 cy0 = 0 end
+  if cx1 > w cx1 = w end
+  if cy1 > h cy1 = h end
+  if cx0 >= cx1 or cy0 >= cy1
+    return
+  end
+  y = cy0
+  while y < cy1
+    row = y.to_usize * w.to_usize
+    x = cx0
+    while x < cx1
+      idx = row + x.to_usize
+      if alpha >= 255
+        fb[idx] = color
+      else
+        fb[idx] = rnd_blend_argb(fb[idx], color, alpha)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def rnd_draw_char_argb(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  x: I32,
+  y: I32,
+  ch: U8,
+  scale: I32,
+  color: U32
+) -> Void
+  sc = scale
+  if sc < 1 sc = 1 end
+  row: I32 = 0
+  while row < 7
+    bits = rnd_font_row(ch, row)
+    if bits != 0
+      col: I32 = 0
+      while col < 5
+        if ((bits >> (4 - col).to_u8) & 1) != 0
+          py0 = y + row * sc
+          px0 = x + col * sc
+          rnd_draw_rect_argb(fb, w, h, px0, py0, sc, sc, color, 255)
+        end
+        col += 1
+      end
+    end
+    row += 1
+  end
+end
+
+@[nogc]
+def rnd_draw_text_bytes_argb(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  x: I32,
+  y: I32,
+  buf: Ptr[U8],
+  len: Usize,
+  scale: I32,
+  color: U32,
+  shadow: Bool
+) -> Void
+  sc = scale
+  if sc < 1 sc = 1 end
+  adv = 6 * sc
+  cx = x
+  i: Usize = 0
+  while i < len
+    ch = buf[i]
+    if ch != 32
+      if shadow
+        rnd_draw_char_argb(fb, w, h, cx + sc, y + sc, ch, sc, 0xFF000000)
+      end
+      rnd_draw_char_argb(fb, w, h, cx, y, ch, sc, color)
+    end
+    cx += adv
+    i += 1
+  end
+end
+
+@[nogc]
+def rnd_draw_text_str_argb(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  x: I32,
+  y: I32,
+  text: String,
+  scale: I32,
+  color: U32,
+  shadow: Bool
+) -> Void
+  if text.len == 0
+    return
+  end
+  sc = scale
+  if sc < 1 sc = 1 end
+  adv = 6 * sc
+  cx = x
+  i: Usize = 0
+  while i < text.len
+    ch = text[i]
+    if ch != 32
+      if shadow
+        rnd_draw_char_argb(fb, w, h, cx + sc, y + sc, ch, sc, 0xFF000000)
+      end
+      rnd_draw_char_argb(fb, w, h, cx, y, ch, sc, color)
+    end
+    cx += adv
+    i += 1
+  end
+end
+
+@[nogc]
+def rnd_append_u8(buf: Ptr[U8], pos: Ptr[Usize], cap: Usize, b: U8) -> Void
+  if pos.* < cap
+    buf[pos.*] = b
+    pos.* = pos.* + 1
+  end
+end
+
+@[nogc]
+def rnd_append_i32(buf: Ptr[U8], pos: Ptr[Usize], cap: Usize, val: I32) -> Void
+  v: I64 = val.to_i64
+  if v < 0
+    rnd_append_u8(buf, pos, cap, 45)
+    v = -v
+  end
+  if v == 0
+    rnd_append_u8(buf, pos, cap, 48)
+    return
+  end
+  digits = StaticArray[U8, 16].zero()
+  n: I32 = 0
+  while v > 0 and n < 16
+    digits[n.to_usize] = (48 + (v % 10)).to_u8
+    v = v / 10
+    n += 1
+  end
+  while n > 0
+    n -= 1
+    rnd_append_u8(buf, pos, cap, digits[n.to_usize])
+  end
+end
+
+class SoftwareRenderer
+  width: I32
+  height: I32
+  view_h: I32
+  fb_idx: Ptr[U8]?
+  fb_argb: Ptr[U32]?
+  top_clip: Ptr[I32]?
+  bot_clip: Ptr[I32]?
+  wall_depth: Ptr[F32]?
+  solid_done: Ptr[U8]?
+  vp_top: Ptr[I16]?
+  vp_bot: Ptr[I16]?
+  span_start: Ptr[I32]?
+  jobs: Ptr[ojobs.OsmiumJobSystem]?
+  stats: rt.RenderStats
+
+  # Per-frame scratch state (fixed-capacity, zero per-frame heap allocation)
+  visplanes: StaticArray[Visplane, 128]
+  vp_count: I32
+  masked_segs: StaticArray[MaskedSeg, 256]
+  masked_count: I32
+  portal_clips: StaticArray[PortalClip, 256]
+  portal_clip_count: I32
+  vis_sprites: StaticArray[VisSprite, 512]
+  vis_sprite_count: I32
+  draw_order: StaticArray[DrawOrderEntry, 768]
+
+  # Active frame projection parameters
+  cam_x: F64
+  cam_y: F64
+  cam_z: F64
+  cam_angle: fx.Bam
+  pitch_px: I32
+  cos_a: F64
+  sin_a: F64
+  half_w: F64
+  horizon_y: F64
+  focal_x: F64
+  focal_y: F64
+  extra_light: I32
+  fixed_colormap: I32
+  sky_tex_idx: I32
+  has_stbar_digits: Bool
+
+  # Decoded patch cache & cached WAD resource handles
+  patch_cache: Array[CachedPatch]
+  cached_wad_lumps: Usize
+  cached_wad_tex: Usize
+  cached_wad_flats: Usize
+  cached_stbar_cache: I32
+  cached_digit_cache: StaticArray[I32, 10]
+  cached_prcnt_cache: I32
+  cached_face_cache: StaticArray[I32, 6]
+  cached_key_cache: StaticArray[I32, 3]
+  cached_wing_flat: I32
+  cached_sky_tex: I32
+
+  def initialize(w: I32, h: I32)
+    @width = 0
+    @height = 0
+    @view_h = 0
+    @fb_idx = nil
+    @fb_argb = nil
+    @top_clip = nil
+    @bot_clip = nil
+    @wall_depth = nil
+    @solid_done = nil
+    @vp_top = nil
+    @vp_bot = nil
+    @span_start = nil
+    @jobs = nil
+    @stats = rt.zero_render_stats()
+    @visplanes = StaticArray[Visplane, 128].zero()
+    @vp_count = 0
+    @masked_segs = StaticArray[MaskedSeg, 256].zero()
+    @masked_count = 0
+    @portal_clips = StaticArray[PortalClip, 256].zero()
+    @portal_clip_count = 0
+    @vis_sprites = StaticArray[VisSprite, 512].zero()
+    @vis_sprite_count = 0
+    @draw_order = StaticArray[DrawOrderEntry, 768].zero()
+    @cam_x = 0.0
+    @cam_y = 0.0
+    @cam_z = 41.0
+    @cam_angle = 0
+    @pitch_px = 0
+    @cos_a = 1.0
+    @sin_a = 0.0
+    @half_w = 160.0
+    @horizon_y = 100.0
+    @focal_x = 133.333
+    @focal_y = 133.333
+    @extra_light = 0
+    @fixed_colormap = -1
+    @sky_tex_idx = -1
+    @has_stbar_digits = false
+    @patch_cache = Array[CachedPatch].new()
+    @cached_wad_lumps = 0
+    @cached_wad_tex = 0
+    @cached_wad_flats = 0
+    @cached_stbar_cache = -1
+    @cached_digit_cache = StaticArray[I32, 10].zero()
+    di: Usize = 0
+    while di < 10
+      @cached_digit_cache[di] = -1
+      di += 1
+    end
+    @cached_prcnt_cache = -1
+    @cached_face_cache = StaticArray[I32, 6].zero()
+    fi_init: Usize = 0
+    while fi_init < 6
+      @cached_face_cache[fi_init] = -1
+      fi_init += 1
+    end
+    @cached_key_cache = StaticArray[I32, 3].zero()
+    ki_init: Usize = 0
+    while ki_init < 3
+      @cached_key_cache[ki_init] = -1
+      ki_init += 1
+    end
+    @cached_wing_flat = -1
+    @cached_sky_tex = -1
+
+    _ = self.resize(w, h)
+  end
+
+  @[nogc]
+  def free_frame_buffers() -> Void
+    if @fb_idx != nil
+      omem.osm_mem_free(@fb_idx)
+      @fb_idx = nil
+    end
+    if @fb_argb != nil
+      omem.osm_mem_free(bitcast[Ptr[U8]?](@fb_argb))
+      @fb_argb = nil
+    end
+    if @top_clip != nil
+      omem.osm_mem_free(bitcast[Ptr[U8]?](@top_clip))
+      @top_clip = nil
+    end
+    if @bot_clip != nil
+      omem.osm_mem_free(bitcast[Ptr[U8]?](@bot_clip))
+      @bot_clip = nil
+    end
+    if @wall_depth != nil
+      omem.osm_mem_free(bitcast[Ptr[U8]?](@wall_depth))
+      @wall_depth = nil
+    end
+    if @solid_done != nil
+      omem.osm_mem_free(@solid_done)
+      @solid_done = nil
+    end
+    if @vp_top != nil
+      omem.osm_mem_free(bitcast[Ptr[U8]?](@vp_top))
+      @vp_top = nil
+    end
+    if @vp_bot != nil
+      omem.osm_mem_free(bitcast[Ptr[U8]?](@vp_bot))
+      @vp_bot = nil
+    end
+    if @span_start != nil
+      omem.osm_mem_free(bitcast[Ptr[U8]?](@span_start))
+      @span_start = nil
+    end
+  end
+
+  @[nogc]
+  def resize(w_in: I32, h_in: I32) -> Bool
+    dims = rt.clamp_render_dimensions(w_in, h_in)
+    cw = dims.width
+    ch = dims.height
+    if cw == @width and ch == @height and @fb_idx != nil and @fb_argb != nil
+      return true
+    end
+
+    self.free_frame_buffers()
+
+    wu = cw.to_usize
+    hu = ch.to_usize
+    px_cnt = wu * hu
+
+    fi = omem.osm_mem_calloc(px_cnt, 1)
+    fa = omem.osm_mem_calloc(px_cnt, 4)
+    tc = omem.osm_mem_calloc(wu, 4)
+    bc = omem.osm_mem_calloc(wu, 4)
+    wd = omem.osm_mem_calloc(wu, 4)
+    sd = omem.osm_mem_calloc(wu, 1)
+    vt = omem.osm_mem_calloc(max_visplanes.to_usize * wu, 2)
+    vb = omem.osm_mem_calloc(max_visplanes.to_usize * wu, 2)
+    ss = omem.osm_mem_calloc(hu, 4)
+
+    if fi == nil or fa == nil or tc == nil or bc == nil or wd == nil or \
+       sd == nil or vt == nil or vb == nil or ss == nil
+      @fb_idx = fi
+      if fa != nil @fb_argb = bitcast[Ptr[U32]](fa) end
+      if tc != nil @top_clip = bitcast[Ptr[I32]](tc) end
+      if bc != nil @bot_clip = bitcast[Ptr[I32]](bc) end
+      if wd != nil @wall_depth = bitcast[Ptr[F32]](wd) end
+      @solid_done = sd
+      if vt != nil @vp_top = bitcast[Ptr[I16]](vt) end
+      if vb != nil @vp_bot = bitcast[Ptr[I16]](vb) end
+      if ss != nil @span_start = bitcast[Ptr[I32]](ss) end
+      self.free_frame_buffers()
+      @width = 0
+      @height = 0
+      @view_h = 0
+      return false
+    end
+
+    @fb_idx = fi
+    @fb_argb = bitcast[Ptr[U32]](fa)
+    @top_clip = bitcast[Ptr[I32]](tc)
+    @bot_clip = bitcast[Ptr[I32]](bc)
+    @wall_depth = bitcast[Ptr[F32]](wd)
+    @solid_done = sd
+    @vp_top = bitcast[Ptr[I16]](vt)
+    @vp_bot = bitcast[Ptr[I16]](vb)
+    @span_start = bitcast[Ptr[I32]](ss)
+    @width = cw
+    @height = ch
+    @view_h = ch
+
+    if (cw * ch) >= parallel_blit_min_pixels and @jobs == nil
+      @jobs = ojobs.osmium_h_jobs_create(0)
+    end
+    true
+  end
+
+  @[nogc]
+  def destroy() -> Void
+    self.free_frame_buffers()
+    if @jobs != nil
+      ojobs.osmium_h_jobs_destroy(@jobs)
+      @jobs = nil
+    end
+    @width = 0
+    @height = 0
+    @view_h = 0
+  end
+
+  def clear_patch_cache() -> Void
+    @patch_cache = Array[CachedPatch].new()
+    @cached_wad_lumps = 0
+    @cached_wad_tex = 0
+    @cached_wad_flats = 0
+    @cached_stbar_cache = -1
+    di: Usize = 0
+    while di < 10
+      @cached_digit_cache[di] = -1
+      di += 1
+    end
+    @cached_prcnt_cache = -1
+    fi_clr: Usize = 0
+    while fi_clr < 6
+      @cached_face_cache[fi_clr] = -1
+      fi_clr += 1
+    end
+    ki_clr: Usize = 0
+    while ki_clr < 3
+      @cached_key_cache[ki_clr] = -1
+      ki_clr += 1
+    end
+    @cached_wing_flat = -1
+    @cached_sky_tex = -1
+  end
+
+  def ensure_cached_patch(arch: wad.WadArchive, lump_idx: I32) -> I32
+    if lump_idx < 0 or lump_idx.to_usize >= arch.lumps.len
+      return -1
+    end
+    l = arch.lumps[lump_idx.to_usize]
+    i: Usize = 0
+    while i < @patch_cache.len
+      cp = @patch_cache[i]
+      if cp.lump_idx == lump_idx and cp.lump_size == l.size and cp.lump_name == l.name
+        return i.to_i32
+      end
+      i += 1
+    end
+    dec = arch.decode_patch(lump_idx)
+    match dec
+    when .err(_)
+      return -1
+    when .ok(pat)
+      idx = @patch_cache.len.to_i32
+      @patch_cache.push(CachedPatch {
+        lump_idx: lump_idx,
+        lump_size: l.size,
+        lump_name: l.name,
+        patch: pat
+      })
+      return idx
+    end
+  end
+
+  @[nogc]
+  def pixel_argb(x: I32, y: I32) -> U32
+    fa_opt = @fb_argb
+    if fa_opt == nil or x < 0 or y < 0 or x >= @width or y >= @height
+      return 0
+    end
+    fa: Ptr[U32] = fa_opt
+    fa[y.to_usize * @width.to_usize + x.to_usize]
+  end
+
+  @[nogc]
+  def pixel_idx(x: I32, y: I32) -> U8
+    fi_opt = @fb_idx
+    if fi_opt == nil or x < 0 or y < 0 or x >= @width or y >= @height
+      return 0
+    end
+    fi: Ptr[U8] = fi_opt
+    fi[y.to_usize * @width.to_usize + x.to_usize]
+  end
+
+  # --- Visplane pool management ---
+
+  @[nogc]
+  def draw_sky_column(
+    arch: wad.WadArchive,
+    fi: Ptr[U8],
+    x: I32,
+    y0: I32,
+    y1: I32
+  ) -> Void
+    if y0 > y1 or x < 0 or x >= @width
+      return
+    end
+    cy0 = y0
+    cy1 = y1
+    if cy0 < 0 cy0 = 0 end
+    if cy1 >= @view_h cy1 = @view_h - 1 end
+    if cy0 > cy1 return end
+
+    w = @width.to_usize
+    xu = x.to_usize
+    cm_idx: I32 = 0
+    if @fixed_colormap >= 0
+      cm_idx = @fixed_colormap
+      if cm_idx > 33 cm_idx = 33 end
+    end
+    has_cm = arch.colormaps.len > 0
+
+    if @sky_tex_idx >= 0 and @sky_tex_idx.to_usize < arch.textures.len
+      sky = arch.textures[@sky_tex_idx.to_usize]
+      if sky.width > 0 and sky.height > 0
+        col_ang = math.atan2_f64((x.to_f64 + 0.5 - @half_w), @focal_x)
+        yaw = (@cam_angle.to_f64 / 4294967296.0) * math.tau - col_ang
+        u_raw = ((-yaw / (math.pi * 0.5)) * 256.0).to_i32
+        u = rnd_wrap_mod(u_raw, sky.width)
+        col_base = (u * sky.height).to_usize
+
+        # Map [0 .. view_h*0.65] smoothly onto sky texture height, tracking pitch
+        sky_span = @view_h.to_f64 * 0.65
+        if sky_span < 32.0 sky_span = 32.0 end
+        dv_fp: I64 = ((sky.height.to_f64 / sky_span) * 65536.0).to_i64
+        v_fp: I64 = (((cy0.to_f64 - @pitch_px.to_f64) * sky.height.to_f64 / sky_span) * 65536.0).to_i64
+        sh_m1 = sky.height - 1
+
+        if has_cm and @fixed_colormap >= 0
+          cm_u = cm_idx.to_usize
+          if cm_u >= arch.colormaps.len cm_u = arch.colormaps.len - 1 end
+          cm = arch.colormaps[cm_u]
+          y = cy0
+          while y <= cy1
+            tv = (v_fp >> 16).to_i32
+            if tv < 0 tv = 0 end
+            if tv > sh_m1 tv = sh_m1 end
+            px = sky.pixels[col_base + tv.to_usize]
+            fi[y.to_usize * w + xu] = cm[px.to_usize]
+            v_fp += dv_fp
+            y += 1
+          end
+        else
+          y = cy0
+          while y <= cy1
+            tv = (v_fp >> 16).to_i32
+            if tv < 0 tv = 0 end
+            if tv > sh_m1 tv = sh_m1 end
+            fi[y.to_usize * w + xu] = sky.pixels[col_base + tv.to_usize]
+            v_fp += dv_fp
+            y += 1
+          end
+        end
+        return
+      end
+    end
+
+    # Fallback vertical dusk sky gradient
+    y = cy0
+    while y <= cy1
+      t = (y * 28) / @view_h
+      if t > 28 t = 28 end
+      px = (98 + t).to_u8
+      if has_cm and @fixed_colormap >= 0
+        px = arch.colormap_index(cm_idx, px)
+      end
+      fi[y.to_usize * w + xu] = px
+      y += 1
+    end
+  end
+
+  @[nogc]
+  def draw_flat_span(
+    arch: wad.WadArchive,
+    fi: Ptr[U8],
+    y: I32,
+    x1_in: I32,
+    x2_in: I32,
+    plane_h: F64,
+    flat_idx: I32,
+    light_level: I32
+  ) -> Void
+    if y < 0 or y >= @view_h
+      return
+    end
+    x1 = x1_in
+    x2 = x2_in
+    if x1 < 0 x1 = 0 end
+    if x2 >= @width x2 = @width - 1 end
+    if x1 > x2
+      return
+    end
+
+    dy = (y.to_f64 + 0.5) - @horizon_y
+    if dy > -0.001 and dy < 0.001
+      return
+    end
+    row_dist = ((@cam_z - plane_h) * @focal_y) / dy
+    if row_dist <= 0.0 or row_dist > 1000000.0
+      return
+    end
+
+    cm_idx = rnd_colormap_for_light(light_level, @extra_light, @fixed_colormap, row_dist)
+    has_cm = arch.colormaps.len > 0
+    cm_u: Usize = 0
+    if has_cm
+      cm_u = cm_idx.to_usize
+      if cm_u >= arch.colormaps.len cm_u = arch.colormaps.len - 1 end
+    end
+
+    row_off = y.to_usize * @width.to_usize
+
+    if flat_idx < 0 or flat_idx.to_usize >= arch.flats.len
+      # Fallback neutral shaded flat
+      fill_px: U8 = 12
+      if has_cm
+        fill_px = arch.colormaps[cm_u][fill_px.to_usize]
+      end
+      x = x1
+      while x <= x2
+        fi[row_off + x.to_usize] = fill_px
+        x += 1
+      end
+      return
+    end
+
+    flat = arch.flats[flat_idx.to_usize]
+    if flat.pixels.len < 4096
+      return
+    end
+
+    rx = (x1.to_f64 + 0.5 - @half_w) / @focal_x
+    wx = @cam_x + row_dist * (@cos_a + rx * @sin_a)
+    wy = @cam_y + row_dist * (@sin_a - rx * @cos_a)
+    step_scale = row_dist / @focal_x
+    step_wx = step_scale * @sin_a
+    step_wy = -step_scale * @cos_a
+
+    u_fp: I64 = (wx * 65536.0).to_i64
+    v_fp: I64 = (-wy * 65536.0).to_i64
+    du_fp: I64 = (step_wx * 65536.0).to_i64
+    dv_fp: I64 = (-step_wy * 65536.0).to_i64
+
+    if has_cm
+      cm = arch.colormaps[cm_u]
+      x = x1
+      while x <= x2
+        tx = ((u_fp >> 16) & 63).to_usize
+        ty = ((v_fp >> 16) & 63).to_usize
+        texel = flat.pixels[(ty << 6) | tx]
+        fi[row_off + x.to_usize] = cm[texel.to_usize]
+        u_fp += du_fp
+        v_fp += dv_fp
+        x += 1
+      end
+    else
+      x = x1
+      while x <= x2
+        tx = ((u_fp >> 16) & 63).to_usize
+        ty = ((v_fp >> 16) & 63).to_usize
+        fi[row_off + x.to_usize] = flat.pixels[(ty << 6) | tx]
+        u_fp += du_fp
+        v_fp += dv_fp
+        x += 1
+      end
+    end
+  end
+
+  @[nogc]
+  def flush_visplanes(arch: wad.WadArchive) -> Void
+    fi_opt = @fb_idx
+    vt_opt = @vp_top
+    vb_opt = @vp_bot
+    ss_opt = @span_start
+    if fi_opt == nil or vt_opt == nil or vb_opt == nil or ss_opt == nil
+      @vp_count = 0
+      return
+    end
+    fi: Ptr[U8] = fi_opt
+    vt: Ptr[I16] = vt_opt
+    vb: Ptr[I16] = vb_opt
+    ss: Ptr[I32] = ss_opt
+    wu = @width.to_usize
+
+    vi: I32 = 0
+    while vi < @vp_count
+      vp = @visplanes[vi.to_usize]
+      if vp.min_x <= vp.max_x
+        off = vi.to_usize * wu
+        @stats.visplanes_drawn = @stats.visplanes_drawn + 1
+        if vp.is_sky
+          x = vp.min_x
+          while x <= vp.max_x
+            t = vt[off + x.to_usize].to_i32
+            b = vb[off + x.to_usize].to_i32
+            if t <= b
+              self.draw_sky_column(arch, fi, x, t, b)
+            end
+            x += 1
+          end
+        else
+          prev_t: I32 = 1
+          prev_b: I32 = 0
+          x = vp.min_x
+          x_stop = vp.max_x + 1
+          while x <= x_stop
+            cur_t: I32 = 1
+            cur_b: I32 = 0
+            if x <= vp.max_x
+              rt_val = vt[off + x.to_usize].to_i32
+              rb_val = vb[off + x.to_usize].to_i32
+              if rt_val <= rb_val
+                cur_t = rt_val
+                cur_b = rb_val
+              end
+            end
+
+            t1 = prev_t
+            b1 = prev_b
+            t2 = cur_t
+            b2 = cur_b
+
+            while t1 <= b1 and t1 < t2
+              self.draw_flat_span(arch, fi, t1, ss[t1.to_usize], x - 1, vp.height, vp.flat_idx, vp.light_level)
+              t1 += 1
+            end
+            while b1 >= t1 and b1 > b2
+              self.draw_flat_span(arch, fi, b1, ss[b1.to_usize], x - 1, vp.height, vp.flat_idx, vp.light_level)
+              b1 -= 1
+            end
+            while t2 <= b2 and t2 < t1
+              ss[t2.to_usize] = x
+              t2 += 1
+            end
+            while b2 >= t2 and b2 > b1
+              ss[b2.to_usize] = x
+              b2 -= 1
+            end
+
+            prev_t = cur_t
+            prev_b = cur_b
+            x += 1
+          end
+        end
+      end
+      vi += 1
+    end
+    @vp_count = 0
+  end
+
+  @[nogc]
+  def acquire_visplane(
+    arch: wad.WadArchive,
+    height: F64,
+    flat_idx: I32,
+    light_level: I32,
+    is_sky: Bool,
+    x_start: I32,
+    x_end: I32
+  ) -> I32
+    vt_opt = @vp_top
+    vb_opt = @vp_bot
+    if vt_opt == nil or vb_opt == nil or x_start > x_end
+      return -1
+    end
+    vt: Ptr[I16] = vt_opt
+    vb: Ptr[I16] = vb_opt
+    wu = @width.to_usize
+
+    # Attempt to merge into an existing compatible visplane with free columns
+    i: I32 = 0
+    while i < @vp_count
+      vp = @visplanes[i.to_usize]
+      same = (vp.is_sky == is_sky) and (is_sky or (vp.height == height and vp.flat_idx == flat_idx and vp.light_level == light_level))
+      if same
+        off = i.to_usize * wu
+        ov0 = x_start
+        if vp.min_x > ov0 ov0 = vp.min_x end
+        ov1 = x_end
+        if vp.max_x < ov1 ov1 = vp.max_x end
+        free_ok = true
+        x = ov0
+        while x <= ov1
+          if vt[off + x.to_usize] <= vb[off + x.to_usize]
+            free_ok = false
+            break
+          end
+          x += 1
+        end
+        if free_ok
+          if x_start < vp.min_x
+            cx = x_start
+            while cx < vp.min_x
+              vt[off + cx.to_usize] = 32767
+              vb[off + cx.to_usize] = -1
+              cx += 1
+            end
+            @visplanes[i.to_usize].min_x = x_start
+          end
+          if x_end > vp.max_x
+            cx = vp.max_x + 1
+            while cx <= x_end
+              vt[off + cx.to_usize] = 32767
+              vb[off + cx.to_usize] = -1
+              cx += 1
+            end
+            @visplanes[i.to_usize].max_x = x_end
+          end
+          return i
+        end
+      end
+      i += 1
+    end
+
+    # Flush pool cleanly if full so arbitrarily complex maps never overflow
+    if @vp_count >= max_visplanes
+      self.flush_visplanes(arch)
+    end
+
+    idx = @vp_count
+    @vp_count = idx + 1
+    @visplanes[idx.to_usize] = Visplane {
+      height: height,
+      flat_idx: flat_idx,
+      light_level: light_level,
+      is_sky: is_sky,
+      min_x: x_start,
+      max_x: x_end
+    }
+    off = idx.to_usize * wu
+    cx = x_start
+    while cx <= x_end
+      vt[off + cx.to_usize] = 32767
+      vb[off + cx.to_usize] = -1
+      cx += 1
+    end
+    idx
+  end
+
+  @[nogc]
+  def record_visplane_col(vp_idx: I32, x: I32, y0: I32, y1: I32) -> Void
+    if vp_idx < 0 or y0 > y1 or x < 0 or x >= @width
+      return
+    end
+    cy0 = y0
+    cy1 = y1
+    if cy0 < 0 cy0 = 0 end
+    if cy1 >= @view_h cy1 = @view_h - 1 end
+    if cy0 > cy1 return end
+
+    vt_opt = @vp_top
+    vb_opt = @vp_bot
+    if vt_opt == nil or vb_opt == nil return end
+    vt: Ptr[I16] = vt_opt
+    vb: Ptr[I16] = vb_opt
+    pos = vp_idx.to_usize * @width.to_usize + x.to_usize
+    vt[pos] = cy0.to_i16
+    vb[pos] = cy1.to_i16
+  end
+
+  # --- Wall column rasterizer ---
+
+  @[nogc]
+  def draw_wall_column(
+    arch: wad.WadArchive,
+    fi: Ptr[U8],
+    x: I32,
+    y0: I32,
+    y1: I32,
+    tex_idx: I32,
+    tex_u: F64,
+    tex_top_world: F64,
+    y_off: F64,
+    scale: F64,
+    depth: F64,
+    light_level: I32
+  ) -> Void
+    if y0 > y1 or x < 0 or x >= @width
+      return
+    end
+    cy0 = y0
+    cy1 = y1
+    if cy0 < 0 cy0 = 0 end
+    if cy1 >= @view_h cy1 = @view_h - 1 end
+    if cy0 > cy1
+      return
+    end
+
+    cm_idx = rnd_colormap_for_light(light_level, @extra_light, @fixed_colormap, depth)
+    has_cm = arch.colormaps.len > 0
+    cm_u: Usize = 0
+    if has_cm
+      cm_u = cm_idx.to_usize
+      if cm_u >= arch.colormaps.len cm_u = arch.colormaps.len - 1 end
+    end
+
+    wu = @width.to_usize
+    xu = x.to_usize
+
+    if tex_idx < 0 or tex_idx.to_usize >= arch.textures.len
+      # Fallback brick-tone column for missing texture reference
+      fill_px: U8 = 44
+      if has_cm
+        fill_px = arch.colormaps[cm_u][fill_px.to_usize]
+      end
+      y = cy0
+      while y <= cy1
+        fi[y.to_usize * wu + xu] = fill_px
+        y += 1
+      end
+      return
+    end
+
+    tex = arch.textures[tex_idx.to_usize]
+    if tex.width <= 0 or tex.height <= 0 or scale <= 0.000001
+      return
+    end
+
+    u = rnd_wrap_mod(rnd_floor_i32(tex_u), tex.width)
+    col_base = (u * tex.height).to_usize
+    th = tex.height
+    inv_scale = 1.0 / scale
+    v0 = (tex_top_world - @cam_z) - (@horizon_y - (cy0.to_f64 + 0.5)) * inv_scale + y_off
+    v_fp: I64 = (v0 * 65536.0).to_i64
+    dv_fp: I64 = (inv_scale * 65536.0).to_i64
+
+    is_pow2 = (th & (th - 1)) == 0
+    th_mask = th - 1
+
+    if has_cm
+      cm = arch.colormaps[cm_u]
+      y = cy0
+      if is_pow2
+        while y <= cy1
+          tv = ((v_fp >> 16).to_i32) & th_mask
+          px = tex.pixels[col_base + tv.to_usize]
+          fi[y.to_usize * wu + xu] = cm[px.to_usize]
+          v_fp += dv_fp
+          y += 1
+        end
+      else
+        while y <= cy1
+          tv = rnd_wrap_mod((v_fp >> 16).to_i32, th)
+          px = tex.pixels[col_base + tv.to_usize]
+          fi[y.to_usize * wu + xu] = cm[px.to_usize]
+          v_fp += dv_fp
+          y += 1
+        end
+      end
+    else
+      y = cy0
+      while y <= cy1
+        tv = rnd_wrap_mod((v_fp >> 16).to_i32, th)
+        fi[y.to_usize * wu + xu] = tex.pixels[col_base + tv.to_usize]
+        v_fp += dv_fp
+        y += 1
+      end
+    end
+  end
+
+  # --- Seg projection & BSP traversal ---
+
+  @[nogc]
+  def render_seg(arch: wad.WadArchive, map: mapmod.MapData, seg_idx: I32) -> Void
+    if seg_idx < 0 or seg_idx.to_usize >= map.segs.len
+      return
+    end
+    fi_opt = @fb_idx
+    tc_opt = @top_clip
+    bc_opt = @bot_clip
+    wd_opt = @wall_depth
+    sd_opt = @solid_done
+    if fi_opt == nil or tc_opt == nil or bc_opt == nil or wd_opt == nil or sd_opt == nil
+      return
+    end
+    fi: Ptr[U8] = fi_opt
+    tc_arr: Ptr[I32] = tc_opt
+    bc_arr: Ptr[I32] = bc_opt
+    wd_arr: Ptr[F32] = wd_opt
+    sd_arr: Ptr[U8] = sd_opt
+
+    seg = map.segs[seg_idx.to_usize]
+    if seg.sidedef < 0 or seg.front_sector < 0
+      return
+    end
+    if seg.v1 < 0 or seg.v2 < 0 or seg.v1.to_usize >= map.vertices.len or seg.v2.to_usize >= map.vertices.len
+      return
+    end
+
+    va = map.vertices[seg.v1.to_usize]
+    vb = map.vertices[seg.v2.to_usize]
+    v1x = fx.fixed_to_f64(va.x)
+    v1y = fx.fixed_to_f64(va.y)
+    v2x = fx.fixed_to_f64(vb.x)
+    v2y = fx.fixed_to_f64(vb.y)
+
+    dx1 = v1x - @cam_x
+    dy1 = v1y - @cam_y
+    dx2 = v2x - @cam_x
+    dy2 = v2y - @cam_y
+
+    tz1 = dx1 * @cos_a + dy1 * @sin_a
+    tx1 = dx1 * @sin_a - dy1 * @cos_a
+    tz2 = dx2 * @cos_a + dy2 * @sin_a
+    tx2 = dx2 * @sin_a - dy2 * @cos_a
+
+    # Back-face cull
+    det = tz1 * tx2 - tx1 * tz2
+    if det <= 0.0001
+      return
+    end
+
+    # Near-plane cull & clip
+    if tz1 < near_clip_z and tz2 < near_clip_z
+      return
+    end
+
+    sidedef = map.sidedefs[seg.sidedef.to_usize]
+    linedef = map.linedefs[seg.linedef.to_usize]
+    front = map.sectors[seg.front_sector.to_usize]
+
+    seg_dx = v2x - v1x
+    seg_dy = v2y - v1y
+    seg_len = math.sqrt_f64(seg_dx * seg_dx + seg_dy * seg_dy)
+    u_base = fx.fixed_to_f64(seg.offset) + fx.fixed_to_f64(sidedef.x_off)
+    u1 = u_base
+    u2 = u_base + seg_len
+
+    if tz1 < near_clip_z
+      t = (near_clip_z - tz1) / (tz2 - tz1)
+      tx1 = tx1 + (tx2 - tx1) * t
+      u1 = u1 + (u2 - u1) * t
+      tz1 = near_clip_z
+    end
+    if tz2 < near_clip_z
+      t = (near_clip_z - tz2) / (tz1 - tz2)
+      tx2 = tx2 + (tx1 - tx2) * t
+      u2 = u2 + (u1 - u2) * t
+      tz2 = near_clip_z
+    end
+
+    sx1_f = @half_w + (tx1 * @focal_x) / tz1
+    sx2_f = @half_w + (tx2 * @focal_x) / tz2
+    if sx2_f - sx1_f < 0.001
+      return
+    end
+    if sx2_f < 0.0 or sx1_f >= @width.to_f64
+      return
+    end
+
+    x_start = rnd_ceil_i32(sx1_f)
+    x_end = rnd_ceil_i32(sx2_f) - 1
+    if x_start < 0 x_start = 0 end
+    if x_end >= @width x_end = @width - 1 end
+    if x_start > x_end
+      return
+    end
+
+    # Quick check whether any column in [x_start..x_end] is still open
+    any_open = false
+    cx = x_start
+    while cx <= x_end
+      if sd_arr[cx.to_usize] == 0
+        any_open = true
+        break
+      end
+      cx += 1
+    end
+    if !any_open
+      return
+    end
+
+    @stats.segs_drawn = @stats.segs_drawn + 1
+
+    front_ceil = fx.fixed_to_f64(front.ceil_h)
+    front_floor = fx.fixed_to_f64(front.floor_h)
+    y_off = fx.fixed_to_f64(sidedef.y_off)
+
+    span_x = sx2_f - sx1_f
+    inv_z1 = 1.0 / tz1
+    inv_z2 = 1.0 / tz2
+    u_over_z1 = u1 * inv_z1
+    u_over_z2 = u2 * inv_z2
+    d_inv_z = (inv_z2 - inv_z1) / span_x
+    d_u_over_z = (u_over_z2 - u_over_z1) / span_x
+
+    # Determine if 1-sided, closed portal, or open portal
+    is_two_sided = seg.back_sector >= 0 and seg.back_sector.to_usize < map.sectors.len
+    back_ceil = front_ceil
+    back_floor = front_floor
+    back_sky = false
+    is_closed_portal = false
+    if is_two_sided
+      back = map.sectors[seg.back_sector.to_usize]
+      back_ceil = fx.fixed_to_f64(back.ceil_h)
+      back_floor = fx.fixed_to_f64(back.floor_h)
+      back_sky = back.is_sky_ceil
+      if back_ceil <= back_floor or back_ceil <= front_floor or back_floor >= front_ceil
+        is_closed_portal = true
+      end
+    end
+
+    # Acquire ceiling & floor visplanes for this seg's front sector
+    ceil_vp: I32 = -1
+    if front.is_sky_ceil or front_ceil > @cam_z
+      ceil_vp = self.acquire_visplane(arch, front_ceil, front.ceil_flat, front.light_level, front.is_sky_ceil, x_start, x_end)
+    end
+    floor_vp: I32 = -1
+    if front_floor < @cam_z
+      floor_vp = self.acquire_visplane(arch, front_floor, front.floor_flat, front.light_level, false, x_start, x_end)
+    end
+
+    # Precompute vertical texture top anchors
+    mid_tex_top = front_ceil
+    if (linedef.flags & mapmod.ml_dontpegbottom) != 0 and sidedef.mid_tex >= 0 and sidedef.mid_tex.to_usize < arch.textures.len
+      mid_tex_top = front_floor + arch.textures[sidedef.mid_tex.to_usize].height.to_f64
+    end
+
+    upper_tex_top = front_ceil
+    if sidedef.upper_tex >= 0 and sidedef.upper_tex.to_usize < arch.textures.len
+      if (linedef.flags & mapmod.ml_dontpegtop) != 0
+        upper_tex_top = front_ceil
+      else
+        upper_tex_top = back_ceil + arch.textures[sidedef.upper_tex.to_usize].height.to_f64
+      end
+    end
+
+    lower_tex_top = back_floor
+    if (linedef.flags & mapmod.ml_dontpegbottom) != 0
+      lower_tex_top = front_ceil
+    end
+
+    # Record portal clip and deferred masked mid-texture for open 2-sided portals
+    if is_two_sided and !is_closed_portal
+      open_top = front_ceil
+      if back_ceil < open_top open_top = back_ceil end
+      open_bot = front_floor
+      if back_floor > open_bot open_bot = back_floor end
+      has_step_or_upper = (back_ceil < front_ceil and !(front.is_sky_ceil and back_sky)) or (back_floor > front_floor)
+      if has_step_or_upper and @portal_clip_count < max_portal_clips
+        min_d = tz1
+        if tz2 < min_d min_d = tz2 end
+        @portal_clips[@portal_clip_count.to_usize] = PortalClip {
+          x_start: x_start,
+          x_end: x_end,
+          sx1_f: sx1_f,
+          inv_z1: inv_z1,
+          d_inv_z: d_inv_z,
+          open_top_world: open_top,
+          open_bot_world: open_bot,
+          min_depth: min_d
+        }
+        @portal_clip_count = @portal_clip_count + 1
+      end
+      if sidedef.mid_tex >= 0 and sidedef.mid_tex.to_usize < arch.textures.len and @masked_count < max_masked_segs
+        m_top = open_top
+        if (linedef.flags & mapmod.ml_dontpegbottom) != 0
+          m_top = open_bot + arch.textures[sidedef.mid_tex.to_usize].height.to_f64
+        end
+        @masked_segs[@masked_count.to_usize] = MaskedSeg {
+          x_start: x_start,
+          x_end: x_end,
+          sx1_f: sx1_f,
+          inv_z1: inv_z1,
+          d_inv_z: d_inv_z,
+          u_over_z1: u_over_z1,
+          d_u_over_z: d_u_over_z,
+          tex_idx: sidedef.mid_tex,
+          tex_top_world: m_top,
+          y_off: y_off,
+          open_top_world: open_top,
+          open_bot_world: open_bot,
+          light_level: front.light_level,
+          sort_depth: (tz1 + tz2) * 0.5
+        }
+        @masked_count = @masked_count + 1
+      end
+    end
+
+    # Column sweep
+    fx_off = x_start.to_f64 - sx1_f
+    inv_z = inv_z1 + d_inv_z * fx_off
+    u_over_z = u_over_z1 + d_u_over_z * fx_off
+
+    x = x_start
+    while x <= x_end
+      xu = x.to_usize
+      if sd_arr[xu] == 0 and inv_z > 0.0000001
+        depth = 1.0 / inv_z
+        scale = @focal_y * inv_z
+        tex_u = u_over_z * depth
+
+        tc = tc_arr[xu]
+        bc = bc_arr[xu]
+
+        wall_top = rnd_floor_i32(@horizon_y - (front_ceil - @cam_z) * scale)
+        wall_bot = rnd_floor_i32(@horizon_y - (front_floor - @cam_z) * scale)
+
+        # Ceiling span above front wall top
+        if ceil_vp >= 0
+          c_bot = wall_top - 1
+          if c_bot > bc c_bot = bc end
+          if tc <= c_bot
+            self.record_visplane_col(ceil_vp, x, tc, c_bot)
+          end
+        end
+
+        # Floor span below front wall bottom
+        if floor_vp >= 0
+          f_top = wall_bot + 1
+          if f_top < tc f_top = tc end
+          if f_top <= bc
+            self.record_visplane_col(floor_vp, x, f_top, bc)
+          end
+        end
+
+        if !is_two_sided
+          w_top = wall_top
+          if w_top < tc w_top = tc end
+          w_bot = wall_bot
+          if w_bot > bc w_bot = bc end
+          if w_top <= w_bot
+            self.draw_wall_column(arch, fi, x, w_top, w_bot, sidedef.mid_tex, tex_u, mid_tex_top, y_off, scale, depth, front.light_level)
+          end
+          tc_arr[xu] = @view_h
+          bc_arr[xu] = -1
+          sd_arr[xu] = 1
+          wd_arr[xu] = depth.to_f32
+          @stats.columns_filled = @stats.columns_filled + 1
+        elsif is_closed_portal
+          w_top = wall_top
+          if w_top < tc w_top = tc end
+          w_bot = wall_bot
+          if w_bot > bc w_bot = bc end
+          if w_top <= w_bot
+            # Closed doors & lowered ceilings draw upper_tex; raised floors draw lower_tex
+            ctex = sidedef.upper_tex
+            ctop = upper_tex_top
+            if ctex < 0
+              ctex = sidedef.lower_tex
+              ctop = lower_tex_top
+            end
+            if ctex < 0
+              ctex = sidedef.mid_tex
+              ctop = mid_tex_top
+            end
+            self.draw_wall_column(arch, fi, x, w_top, w_bot, ctex, tex_u, ctop, y_off, scale, depth, front.light_level)
+          end
+          tc_arr[xu] = @view_h
+          bc_arr[xu] = -1
+          sd_arr[xu] = 1
+          wd_arr[xu] = depth.to_f32
+          @stats.columns_filled = @stats.columns_filled + 1
+        else
+          # Open 2-sided portal
+          new_tc = tc
+          if wall_top > new_tc new_tc = wall_top end
+          new_bc = bc
+          if wall_bot < new_bc new_bc = wall_bot end
+
+          if back_ceil < front_ceil
+            b_ceil_y = rnd_floor_i32(@horizon_y - (back_ceil - @cam_z) * scale)
+            u_top = new_tc
+            u_bot = b_ceil_y - 1
+            if u_bot > new_bc u_bot = new_bc end
+            if u_top <= u_bot
+              if front.is_sky_ceil and back_sky
+                if ceil_vp >= 0
+                  self.record_visplane_col(ceil_vp, x, tc, u_bot)
+                end
+              elsif sidedef.upper_tex >= 0
+                self.draw_wall_column(arch, fi, x, u_top, u_bot, sidedef.upper_tex, tex_u, upper_tex_top, y_off, scale, depth, front.light_level)
+              end
+            end
+            if b_ceil_y > new_tc new_tc = b_ceil_y end
+          end
+
+          if back_floor > front_floor
+            b_floor_y = rnd_floor_i32(@horizon_y - (back_floor - @cam_z) * scale)
+            l_top = b_floor_y + 1
+            if l_top < new_tc l_top = new_tc end
+            l_bot = new_bc
+            if l_top <= l_bot and sidedef.lower_tex >= 0
+              self.draw_wall_column(arch, fi, x, l_top, l_bot, sidedef.lower_tex, tex_u, lower_tex_top, y_off, scale, depth, front.light_level)
+            end
+            if b_floor_y < new_bc new_bc = b_floor_y end
+          end
+
+          tc_arr[xu] = new_tc
+          bc_arr[xu] = new_bc
+          if new_tc > new_bc
+            sd_arr[xu] = 1
+            wd_arr[xu] = depth.to_f32
+            @stats.columns_filled = @stats.columns_filled + 1
+          end
+        end
+      end
+      inv_z += d_inv_z
+      u_over_z += d_u_over_z
+      x += 1
+    end
+  end
+
+  @[nogc]
+  def render_subsector(arch: wad.WadArchive, map: mapmod.MapData, ss_idx: Usize) -> Void
+    if ss_idx >= map.subsectors.len
+      return
+    end
+    @stats.subsectors_visited = @stats.subsectors_visited + 1
+    ss = map.subsectors[ss_idx]
+    i: I32 = 0
+    while i < ss.seg_count
+      if @stats.columns_filled >= @width
+        return
+      end
+      self.render_seg(arch, map, ss.first_seg + i)
+      i += 1
+    end
+  end
+
+  @[nogc]
+  def bbox_in_front(bbox: StaticArray[fx.Fixed, 4]) -> Bool
+    top = fx.fixed_to_f64(bbox[mapmod.bbox_top])
+    bot = fx.fixed_to_f64(bbox[mapmod.bbox_bottom])
+    left = fx.fixed_to_f64(bbox[mapmod.bbox_left])
+    right = fx.fixed_to_f64(bbox[mapmod.bbox_right])
+
+    if @cam_x >= left and @cam_x <= right and @cam_y >= bot and @cam_y <= top
+      return true
+    end
+    if ((left - @cam_x) * @cos_a + (top - @cam_y) * @sin_a) >= near_clip_z
+      return true
+    end
+    if ((right - @cam_x) * @cos_a + (top - @cam_y) * @sin_a) >= near_clip_z
+      return true
+    end
+    if ((left - @cam_x) * @cos_a + (bot - @cam_y) * @sin_a) >= near_clip_z
+      return true
+    end
+    if ((right - @cam_x) * @cos_a + (bot - @cam_y) * @sin_a) >= near_clip_z
+      return true
+    end
+    false
+  end
+
+  @[nogc]
+  def render_bsp_node(
+    arch: wad.WadArchive,
+    map: mapmod.MapData,
+    cam: rt.CameraView,
+    node_id: U16,
+    depth: I32
+  ) -> Void
+    if depth > max_bsp_depth or @stats.columns_filled >= @width
+      return
+    end
+    if (node_id & mapmod.nf_subsector) != 0
+      ss_idx = (node_id & 0x7FFF).to_usize
+      self.render_subsector(arch, map, ss_idx)
+      return
+    end
+    ni = node_id.to_usize
+    if ni >= map.nodes.len
+      return
+    end
+    node = map.nodes[ni]
+    side = mapmod.point_on_node_side(node, cam.x, cam.y)
+    near_child = node.right_child
+    far_child = node.left_child
+    far_bbox = node.bbox_left
+    if side != 0
+      near_child = node.left_child
+      far_child = node.right_child
+      far_bbox = node.bbox_right
+    end
+
+    self.render_bsp_node(arch, map, cam, near_child, depth + 1)
+    if @stats.columns_filled < @width and self.bbox_in_front(far_bbox)
+      self.render_bsp_node(arch, map, cam, far_child, depth + 1)
+    end
+  end
+
+  # --- Deferred sprites & masked mid-textures ---
+
+  @[nogc]
+  def draw_masked_seg(arch: wad.WadArchive, ms: MaskedSeg) -> Void
+    fi_opt = @fb_idx
+    wd_opt = @wall_depth
+    if fi_opt == nil or wd_opt == nil
+      return
+    end
+    fi: Ptr[U8] = fi_opt
+    wd: Ptr[F32] = wd_opt
+    if ms.tex_idx < 0 or ms.tex_idx.to_usize >= arch.textures.len
+      return
+    end
+    tex = arch.textures[ms.tex_idx.to_usize]
+    if tex.width <= 0 or tex.height <= 0
+      return
+    end
+
+    has_cm = arch.colormaps.len > 0
+    wu = @width.to_usize
+
+    fx_off = ms.x_start.to_f64 - ms.sx1_f
+    inv_z = ms.inv_z1 + ms.d_inv_z * fx_off
+    u_over_z = ms.u_over_z1 + ms.d_u_over_z * fx_off
+
+    x = ms.x_start
+    while x <= ms.x_end
+      if inv_z > 0.0000001
+        depth = 1.0 / inv_z
+        if depth.to_f32 < wd[x.to_usize]
+          scale = @focal_y * inv_z
+          if scale > 0.000001
+            tex_u = u_over_z * depth
+            y_top = rnd_floor_i32(@horizon_y - (ms.open_top_world - @cam_z) * scale)
+            y_bot = rnd_floor_i32(@horizon_y - (ms.open_bot_world - @cam_z) * scale)
+            if y_top < 0 y_top = 0 end
+            if y_bot >= @view_h y_bot = @view_h - 1 end
+
+            # Clip masked mid-texture column against nearer 2-sided portal openings
+            pi: I32 = 0
+            while pi < @portal_clip_count
+              pc = @portal_clips[pi.to_usize]
+              if x >= pc.x_start and x <= pc.x_end and pc.min_depth < depth
+                pinv_z = pc.inv_z1 + pc.d_inv_z * (x.to_f64 - pc.sx1_f)
+                if pinv_z > 0.0000001
+                  pdepth = 1.0 / pinv_z
+                  if pdepth < depth - 0.01
+                    pscale = @focal_y * pinv_z
+                    ptop = rnd_floor_i32(@horizon_y - (pc.open_top_world - @cam_z) * pscale)
+                    pbot = rnd_floor_i32(@horizon_y - (pc.open_bot_world - @cam_z) * pscale)
+                    if ptop > y_top y_top = ptop end
+                    if pbot < y_bot y_bot = pbot end
+                  end
+                end
+              end
+              pi += 1
+            end
+
+            if y_top <= y_bot
+              u = rnd_wrap_mod(rnd_floor_i32(tex_u), tex.width)
+              col_base = (u * tex.height).to_usize
+              inv_scale = 1.0 / scale
+              v0 = (ms.tex_top_world - @cam_z) - (@horizon_y - (y_top.to_f64 + 0.5)) * inv_scale + ms.y_off
+              v_fp: I64 = (v0 * 65536.0).to_i64
+              dv_fp: I64 = (inv_scale * 65536.0).to_i64
+
+              cm_idx = rnd_colormap_for_light(ms.light_level, @extra_light, @fixed_colormap, depth)
+              cm_u: Usize = 0
+              if has_cm
+                cm_u = cm_idx.to_usize
+                if cm_u >= arch.colormaps.len cm_u = arch.colormaps.len - 1 end
+              end
+
+              xu = x.to_usize
+              if has_cm
+                cm = arch.colormaps[cm_u]
+                y = y_top
+                while y <= y_bot
+                  tv = (v_fp >> 16).to_i32
+                  if tv >= 0 and tv < tex.height
+                    sidx = col_base + tv.to_usize
+                    if tex.opaque[sidx] != 0
+                      fi[y.to_usize * wu + xu] = cm[tex.pixels[sidx].to_usize]
+                    end
+                  end
+                  v_fp += dv_fp
+                  y += 1
+                end
+              else
+                y = y_top
+                while y <= y_bot
+                  tv = (v_fp >> 16).to_i32
+                  if tv >= 0 and tv < tex.height
+                    sidx = col_base + tv.to_usize
+                    if tex.opaque[sidx] != 0
+                      fi[y.to_usize * wu + xu] = tex.pixels[sidx]
+                    end
+                  end
+                  v_fp += dv_fp
+                  y += 1
+                end
+              end
+            end
+          end
+        end
+      end
+      inv_z += ms.d_inv_z
+      u_over_z += ms.d_u_over_z
+      x += 1
+    end
+  end
+
+  @[nogc]
+  def draw_vissprite(arch: wad.WadArchive, sp: VisSprite) -> Void
+    fi_opt = @fb_idx
+    wd_opt = @wall_depth
+    if fi_opt == nil or wd_opt == nil
+      return
+    end
+    fi: Ptr[U8] = fi_opt
+    wd: Ptr[F32] = wd_opt
+    if sp.cache_idx < 0 or sp.cache_idx.to_usize >= @patch_cache.len
+      return
+    end
+    pat = @patch_cache[sp.cache_idx.to_usize].patch
+    if pat.width <= 0 or pat.height <= 0
+      return
+    end
+
+    cx1 = sp.x1
+    cx2 = sp.x2
+    if cx1 < 0 cx1 = 0 end
+    if cx2 >= @width cx2 = @width - 1 end
+    if cx1 > cx2
+      return
+    end
+
+    cy1_base = sp.y1
+    cy2_base = sp.y2
+    if cy1_base < 0 cy1_base = 0 end
+    if cy2_base >= @view_h cy2_base = @view_h - 1 end
+    if cy1_base > cy2_base
+      return
+    end
+
+    cm_idx = rnd_colormap_for_light(sp.light_level, @extra_light, @fixed_colormap, sp.depth)
+    has_cm = arch.colormaps.len > 0
+    cm_u: Usize = 0
+    if has_cm
+      cm_u = cm_idx.to_usize
+      if cm_u >= arch.colormaps.len cm_u = arch.colormaps.len - 1 end
+    end
+
+    wu = @width.to_usize
+    sp_depth_f = sp.depth.to_f32
+    dv_fp: I64 = (sp.dv_dy * 65536.0).to_i64
+    drew_any = false
+
+    x = cx1
+    while x <= cx2
+      xu = x.to_usize
+      if sp_depth_f < wd[xu]
+        col_y1 = cy1_base
+        col_y2 = cy2_base
+
+        # Clip sprite column against nearer 2-sided portal openings (steps/overhangs)
+        pi: I32 = 0
+        while pi < @portal_clip_count
+          pc = @portal_clips[pi.to_usize]
+          if x >= pc.x_start and x <= pc.x_end and pc.min_depth < sp.depth
+            pinv_z = pc.inv_z1 + pc.d_inv_z * (x.to_f64 - pc.sx1_f)
+            if pinv_z > 0.0000001
+              pdepth = 1.0 / pinv_z
+              if pdepth < sp.depth
+                pscale = @focal_y * pinv_z
+                ptop = rnd_floor_i32(@horizon_y - (pc.open_top_world - @cam_z) * pscale)
+                pbot = rnd_floor_i32(@horizon_y - (pc.open_bot_world - @cam_z) * pscale)
+                if ptop > col_y1 col_y1 = ptop end
+                if pbot < col_y2 col_y2 = pbot end
+              end
+            end
+          end
+          pi += 1
+        end
+
+        if col_y1 <= col_y2
+          u_f = sp.u_start + (x - sp.x1).to_f64 * sp.du_dx
+          tu = rnd_floor_i32(u_f)
+          if sp.flip_x
+            tu = (pat.width - 1) - tu
+          end
+          if tu >= 0 and tu < pat.width
+            col_base = (tu * pat.height).to_usize
+            v0 = sp.v_start + (col_y1 - sp.y1).to_f64 * sp.dv_dy
+            v_fp: I64 = (v0 * 65536.0).to_i64
+            if has_cm
+              cm = arch.colormaps[cm_u]
+              y = col_y1
+              while y <= col_y2
+                tv = (v_fp >> 16).to_i32
+                if tv >= 0 and tv < pat.height
+                  sidx = col_base + tv.to_usize
+                  if pat.opaque[sidx] != 0
+                    fi[y.to_usize * wu + xu] = cm[pat.pixels[sidx].to_usize]
+                    drew_any = true
+                  end
+                end
+                v_fp += dv_fp
+                y += 1
+              end
+            else
+              y = col_y1
+              while y <= col_y2
+                tv = (v_fp >> 16).to_i32
+                if tv >= 0 and tv < pat.height
+                  sidx = col_base + tv.to_usize
+                  if pat.opaque[sidx] != 0
+                    fi[y.to_usize * wu + xu] = pat.pixels[sidx]
+                    drew_any = true
+                  end
+                end
+                v_fp += dv_fp
+                y += 1
+              end
+            end
+          end
+        end
+      end
+      x += 1
+    end
+
+    if drew_any
+      @stats.sprites_drawn = @stats.sprites_drawn + 1
+    end
+  end
+
+  @[nogc]
+  def render_sprites_and_masked(arch: wad.WadArchive) -> Void
+    total: I32 = 0
+    si: I32 = 0
+    while si < @vis_sprite_count and total < 768
+      @draw_order[total.to_usize] = DrawOrderEntry {
+        kind: 0,
+        idx: si,
+        depth: @vis_sprites[si.to_usize].depth
+      }
+      total += 1
+      si += 1
+    end
+    mi: I32 = 0
+    while mi < @masked_count and total < 768
+      @draw_order[total.to_usize] = DrawOrderEntry {
+        kind: 1,
+        idx: mi,
+        depth: @masked_segs[mi.to_usize].sort_depth
+      }
+      total += 1
+      mi += 1
+    end
+
+    # Insertion sort descending by depth (far-to-near painter's order)
+    i: I32 = 1
+    while i < total
+      key = @draw_order[i.to_usize]
+      j = i - 1
+      while j >= 0 and @draw_order[j.to_usize].depth < key.depth
+        @draw_order[(j + 1).to_usize] = @draw_order[j.to_usize]
+        j -= 1
+      end
+      @draw_order[(j + 1).to_usize] = key
+      i += 1
+    end
+
+    k: I32 = 0
+    while k < total
+      ent = @draw_order[k.to_usize]
+      if ent.kind == 0
+        self.draw_vissprite(arch, @vis_sprites[ent.idx.to_usize])
+      else
+        self.draw_masked_seg(arch, @masked_segs[ent.idx.to_usize])
+      end
+      k += 1
+    end
+  end
+
+  # --- Scaled patch blit into indexed framebuffer (PSprite & STBAR) ---
+
+  @[nogc]
+  def blit_patch_scaled_idx(
+    arch: wad.WadArchive,
+    cache_idx: I32,
+    dx0: I32,
+    dy0: I32,
+    dw: I32,
+    dh: I32,
+    clip_y_max: I32,
+    cm_idx: I32
+  ) -> Void
+    fi_opt = @fb_idx
+    if fi_opt == nil or cache_idx < 0 or cache_idx.to_usize >= @patch_cache.len or dw <= 0 or dh <= 0
+      return
+    end
+    fi: Ptr[U8] = fi_opt
+    pat = @patch_cache[cache_idx.to_usize].patch
+    if pat.width <= 0 or pat.height <= 0
+      return
+    end
+
+    x0 = dx0
+    y0 = dy0
+    x1 = dx0 + dw
+    y1 = dy0 + dh
+    if x0 < 0 x0 = 0 end
+    if y0 < 0 y0 = 0 end
+    if x1 > @width x1 = @width end
+    if y1 > clip_y_max y1 = clip_y_max end
+    if x0 >= x1 or y0 >= y1
+      return
+    end
+
+    has_cm = cm_idx >= 0 and arch.colormaps.len > 0
+    cm_u: Usize = 0
+    if has_cm
+      cm_u = cm_idx.to_usize
+      if cm_u >= arch.colormaps.len cm_u = arch.colormaps.len - 1 end
+    end
+
+    wu = @width.to_usize
+    du_fp: I64 = ((pat.width.to_f64 / dw.to_f64) * 65536.0).to_i64
+    dv_fp: I64 = ((pat.height.to_f64 / dh.to_f64) * 65536.0).to_i64
+
+    x = x0
+    if has_cm
+      cm = arch.colormaps[cm_u]
+      while x < x1
+        tu = (((x - dx0).to_i64 * du_fp) >> 16).to_i32
+        if tu >= 0 and tu < pat.width
+          col_base = (tu * pat.height).to_usize
+          v_fp: I64 = (y0 - dy0).to_i64 * dv_fp
+          xu = x.to_usize
+          y = y0
+          while y < y1
+            tv = (v_fp >> 16).to_i32
+            if tv >= 0 and tv < pat.height
+              sidx = col_base + tv.to_usize
+              if pat.opaque[sidx] != 0
+                fi[y.to_usize * wu + xu] = cm[pat.pixels[sidx].to_usize]
+              end
+            end
+            v_fp += dv_fp
+            y += 1
+          end
+        end
+        x += 1
+      end
+    else
+      while x < x1
+        tu = (((x - dx0).to_i64 * du_fp) >> 16).to_i32
+        if tu >= 0 and tu < pat.width
+          col_base = (tu * pat.height).to_usize
+          v_fp: I64 = (y0 - dy0).to_i64 * dv_fp
+          xu = x.to_usize
+          y = y0
+          while y < y1
+            tv = (v_fp >> 16).to_i32
+            if tv >= 0 and tv < pat.height
+              sidx = col_base + tv.to_usize
+              if pat.opaque[sidx] != 0
+                fi[y.to_usize * wu + xu] = pat.pixels[sidx]
+              end
+            end
+            v_fp += dv_fp
+            y += 1
+          end
+        end
+        x += 1
+      end
+    end
+  end
+
+  @[nogc]
+  def draw_stbar_number(
+    arch: wad.WadArchive,
+    digit_cache: StaticArray[I32, 10],
+    val: I32,
+    right_x: I32,
+    top_y: I32,
+    digit_w: I32,
+    digit_h: I32
+  ) -> Void
+    v = val
+    if v < 0 v = 0 end
+    if v > 999 v = 999 end
+
+    cx = right_x
+    if v == 0
+      cx -= digit_w
+      if digit_cache[0] >= 0
+        self.blit_patch_scaled_idx(arch, digit_cache[0], cx, top_y, digit_w, digit_h, @height, -1)
+      end
+      return
+    end
+    while v > 0
+      d = (v % 10).to_usize
+      cx -= digit_w
+      if digit_cache[d] >= 0
+        self.blit_patch_scaled_idx(arch, digit_cache[d], cx, top_y, digit_w, digit_h, @height, -1)
+      end
+      v = v / 10
+    end
+  end
+
+  @[nogc]
+  def draw_classic_stbar_idx(
+    arch: wad.WadArchive,
+    hud: rt.HudView,
+    stbar_cache: I32,
+    digit_cache: StaticArray[I32, 10],
+    prcnt_cache: I32,
+    face_cache: StaticArray[I32, 6],
+    key_cache: StaticArray[I32, 3],
+    wing_flat_idx: I32
+  ) -> Void
+    fi_opt = @fb_idx
+    if fi_opt == nil or @view_h >= @height
+      return
+    end
+    fi: Ptr[U8] = fi_opt
+    bar_h = @height - @view_h
+    bar_w = (bar_h * 320) / 32
+    if bar_w > @width bar_w = @width end
+    bar_x0 = (@width - bar_w) / 2
+    bar_x1 = bar_x0 + bar_w
+
+    wu = @width.to_usize
+    has_wing_flat = wing_flat_idx >= 0 and wing_flat_idx.to_usize < arch.flats.len and arch.flats[wing_flat_idx.to_usize].pixels.len >= 4096
+    has_cm = arch.colormaps.len > 20
+    wing_scale = bar_h / 32
+    if wing_scale < 1 wing_scale = 1 end
+
+    # Fill the full status bar band [view_h .. height - 1] with dimmed tiled flat
+    # so widescreen side wings and any transparent STBAR pixels never show a seam.
+    y = @view_h
+    while y < @height
+      row = y.to_usize * wu
+      ty = (((y - @view_h) / wing_scale) & 63).to_usize
+      x: I32 = 0
+      while x < @width
+        px: U8 = 0
+        if has_wing_flat
+          tx = ((x / wing_scale) & 63).to_usize
+          raw = arch.flats[wing_flat_idx.to_usize].pixels[(ty << 6) | tx]
+          if has_cm
+            px = arch.colormaps[20][raw.to_usize]
+          else
+            px = raw
+          end
+        elsif has_cm
+          px = arch.colormaps[26][4]
+        end
+        fi[row + x.to_usize] = px
+        x += 1
+      end
+      y += 1
+    end
+
+    # Draw STBAR patch (or dark recessed fallback if WAD lacks STBAR)
+    if stbar_cache >= 0
+      self.blit_patch_scaled_idx(arch, stbar_cache, bar_x0, @view_h, bar_w, bar_h, @height, -1)
+    else
+      y = @view_h
+      while y < @height
+        row = y.to_usize * wu
+        c: U8 = 8
+        if has_cm c = arch.colormaps[24][4] end
+        x = bar_x0
+        while x < bar_x1
+          fi[row + x.to_usize] = c
+          x += 1
+        end
+        y += 1
+      end
+    end
+
+    # Draw classic STBAR mugshot face centered in the face box (x=143..176, y=0..31)
+    face_slot: Usize = 0
+    if hud.health <= 0
+      face_slot = 5
+    elsif hud.health >= 80
+      face_slot = 0
+    elsif hud.health >= 60
+      face_slot = 1
+    elsif hud.health >= 40
+      face_slot = 2
+    elsif hud.health >= 20
+      face_slot = 3
+    else
+      face_slot = 4
+    end
+    fc = face_cache[face_slot]
+    if fc < 0
+      fc = face_cache[0]
+    end
+    if fc >= 0 and fc.to_usize < @patch_cache.len
+      fpat = @patch_cache[fc.to_usize].patch
+      fw = (bar_w * fpat.width) / 320
+      fh = (bar_h * fpat.height) / 32
+      box_x = bar_x0 + (bar_w * 143) / 320
+      box_w = (bar_w * 34) / 320
+      fx0 = box_x + (box_w - fw) / 2
+      fy0 = @view_h + (bar_h - fh) / 2
+      if fw > 0 and fh > 0
+        self.blit_patch_scaled_idx(arch, fc, fx0, fy0, fw, fh, @height, -1)
+      end
+    end
+
+    # Draw classic right-aligned STTNUM* digits + STTPRCNT '%' glyphs:
+    # AMMO right-edge x=44, HEALTH right-edge x=90 (+ '%' at x=90),
+    # ARMOR right-edge x=221 (+ '%' at x=221), top y=3 in 320x32 STBAR coords.
+    dw_base: I32 = 14
+    dh_base: I32 = 16
+    if digit_cache[0] >= 0 and digit_cache[0].to_usize < @patch_cache.len
+      d0p = @patch_cache[digit_cache[0].to_usize].patch
+      if d0p.width > 0 dw_base = d0p.width end
+      if d0p.height > 0 dh_base = d0p.height end
+    end
+    dw = (bar_w * dw_base) / 320
+    dh = (bar_h * dh_base) / 32
+    dy = @view_h + (bar_h * 3) / 32
+    if dw > 0 and dh > 0
+      ammo_rx = bar_x0 + (bar_w * 44) / 320
+      hp_rx = bar_x0 + (bar_w * 90) / 320
+      arm_rx = bar_x0 + (bar_w * 221) / 320
+      self.draw_stbar_number(arch, digit_cache, hud.ammo, ammo_rx, dy, dw, dh)
+      self.draw_stbar_number(arch, digit_cache, hud.health, hp_rx, dy, dw, dh)
+      self.draw_stbar_number(arch, digit_cache, hud.armor, arm_rx, dy, dw, dh)
+      if prcnt_cache >= 0 and prcnt_cache.to_usize < @patch_cache.len
+        ppat = @patch_cache[prcnt_cache.to_usize].patch
+        pw = (bar_w * ppat.width) / 320
+        ph = (bar_h * ppat.height) / 32
+        if pw > 0 and ph > 0
+          self.blit_patch_scaled_idx(arch, prcnt_cache, hp_rx, dy, pw, ph, @height, -1)
+          self.blit_patch_scaled_idx(arch, prcnt_cache, arm_rx, dy, pw, ph, @height, -1)
+        end
+      end
+    end
+
+    # Draw classic keycard patches (STKEYS0 blue, STKEYS1 yellow, STKEYS2 red at x=239, y=3/13/23)
+    kx = bar_x0 + (bar_w * 239) / 320
+    if hud.has_blue_key and key_cache[0] >= 0 and key_cache[0].to_usize < @patch_cache.len
+      kp = @patch_cache[key_cache[0].to_usize].patch
+      kw = (bar_w * kp.width) / 320
+      kh = (bar_h * kp.height) / 32
+      if kw > 0 and kh > 0
+        self.blit_patch_scaled_idx(arch, key_cache[0], kx, @view_h + (bar_h * 3) / 32, kw, kh, @height, -1)
+      end
+    end
+    if hud.has_yellow_key and key_cache[1] >= 0 and key_cache[1].to_usize < @patch_cache.len
+      kp = @patch_cache[key_cache[1].to_usize].patch
+      kw = (bar_w * kp.width) / 320
+      kh = (bar_h * kp.height) / 32
+      if kw > 0 and kh > 0
+        self.blit_patch_scaled_idx(arch, key_cache[1], kx, @view_h + (bar_h * 13) / 32, kw, kh, @height, -1)
+      end
+    end
+    if hud.has_red_key and key_cache[2] >= 0 and key_cache[2].to_usize < @patch_cache.len
+      kp = @patch_cache[key_cache[2].to_usize].patch
+      kw = (bar_w * kp.width) / 320
+      kh = (bar_h * kp.height) / 32
+      if kw > 0 and kh > 0
+        self.blit_patch_scaled_idx(arch, key_cache[2], kx, @view_h + (bar_h * 23) / 32, kw, kh, @height, -1)
+      end
+    end
+  end
+
+  # --- Palette blit (single-threaded or OsmiumJobSystem parallel) ---
+
+  @[nogc]
+  def blit_palette_to_argb(arch: wad.WadArchive, palette_idx: I32) -> Void
+    fi_opt = @fb_idx
+    fa_opt = @fb_argb
+    if fi_opt == nil or fa_opt == nil or @width <= 0 or @height <= 0
+      return
+    end
+    fi: Ptr[U8] = fi_opt
+    fa: Ptr[U32] = fa_opt
+
+    pal_lut = StaticArray[U32, 256].zero()
+    c: I32 = 0
+    while c < 256
+      pal_lut[c.to_usize] = arch.palette_color(palette_idx, c.to_u8)
+      c += 1
+    end
+
+    ctx = PaletteBlitCtx {
+      src_idx: fi,
+      dst_argb: fa,
+      pal: &pal_lut[0],
+      width: @width.to_u32
+    }
+
+    if (@width * @height) >= parallel_blit_min_pixels and @jobs != nil
+      grain: U32 = 32
+      if @height >= 1440 grain = 64 end
+      ojobs.osmium_h_jobs_parallel_for(
+        @jobs,
+        @height.to_u32,
+        grain,
+        bitcast[Ptr[Void]](&palette_blit_rows_cb),
+        bitcast[Ptr[Void]?](&ctx)
+      )
+    else
+      palette_blit_rows_cb(bitcast[Ptr[Void]?](&ctx), 0, @height.to_u32)
+    end
+  end
+
+  # --- Post-palette ARGB8888 HUD, key icons, crosshair, messages & perf overlay ---
+
+  @[nogc]
+  def draw_argb_overlays(hud: rt.HudView) -> Void
+    fa_opt = @fb_argb
+    if fa_opt == nil or @width <= 0 or @height <= 0
+      return
+    end
+    fa: Ptr[U32] = fa_opt
+
+    fscale = @height / 360
+    if fscale < 1 fscale = 1 end
+    pad = 8 * fscale
+
+    # Fallback key indicators on classic STBAR when STKEYS0..2 patches are absent
+    if hud.hud_mode == rt.hud_mode_classic and @view_h < @height
+      bar_h = @height - @view_h
+      bar_w = (bar_h * 320) / 32
+      if bar_w > @width bar_w = @width end
+      bar_x0 = (@width - bar_w) / 2
+      kx = bar_x0 + (bar_w * 239) / 320
+      kw = (bar_w * 7) / 320
+      kh = (bar_h * 5) / 32
+      if kh < 2 kh = 2 end
+      if kw < 4 kw = 4 end
+      if hud.has_blue_key and @cached_key_cache[0] < 0
+        rnd_draw_rect_argb(fa, @width, @height, kx, @view_h + (bar_h * 3) / 32, kw, kh, 0xFF38A8FF, 255)
+      end
+      if hud.has_yellow_key and @cached_key_cache[1] < 0
+        rnd_draw_rect_argb(fa, @width, @height, kx, @view_h + (bar_h * 13) / 32, kw, kh, 0xFFFFD838, 255)
+      end
+      if hud.has_red_key and @cached_key_cache[2] < 0
+        rnd_draw_rect_argb(fa, @width, @height, kx, @view_h + (bar_h * 23) / 32, kw, kh, 0xFFFF4040, 255)
+      end
+      if !@has_stbar_digits
+        # Built-in 5x7 fallback digits if WAD lacks STTNUM0..9 patches
+        dsc = bar_h / 16
+        if dsc < 1 dsc = 1 end
+        ty = @view_h + (bar_h - 7 * dsc) / 2
+        nbuf = StaticArray[U8, 16].zero()
+        npos: Usize = 0
+        rnd_append_i32(&nbuf[0], &npos, 16, hud.ammo)
+        rnd_draw_text_bytes_argb(fa, @width, @height, bar_x0 + (bar_w * 16) / 320, ty, &nbuf[0], npos, dsc, 0xFFFF5040, true)
+        npos = 0
+        rnd_append_i32(&nbuf[0], &npos, 16, hud.health)
+        rnd_draw_text_bytes_argb(fa, @width, @height, bar_x0 + (bar_w * 82) / 320, ty, &nbuf[0], npos, dsc, 0xFFFF5040, true)
+        npos = 0
+        rnd_append_i32(&nbuf[0], &npos, 16, hud.armor)
+        rnd_draw_text_bytes_argb(fa, @width, @height, bar_x0 + (bar_w * 194) / 320, ty, &nbuf[0], npos, dsc, 0xFFFF5040, true)
+      end
+    elsif hud.hud_mode == rt.hud_mode_compact
+      # Compact translucent widescreen corner HUD
+      panel_h = 26 * fscale
+      panel_w = 136 * fscale
+      py = @height - panel_h - pad
+      rnd_draw_rect_argb(fa, @width, @height, pad, py, panel_w, panel_h, 0xFF0A0E14, 175)
+      rnd_draw_rect_argb(fa, @width, @height, @width - panel_w - pad, py, panel_w, panel_h, 0xFF0A0E14, 175)
+
+      lbuf = StaticArray[U8, 48].zero()
+      lpos: Usize = 0
+      rnd_append_u8(&lbuf[0], &lpos, 48, 72) # H
+      rnd_append_u8(&lbuf[0], &lpos, 48, 80) # P
+      rnd_append_u8(&lbuf[0], &lpos, 48, 58) # :
+      rnd_append_i32(&lbuf[0], &lpos, 48, hud.health)
+      rnd_append_u8(&lbuf[0], &lpos, 48, 32)
+      rnd_append_u8(&lbuf[0], &lpos, 48, 65) # A
+      rnd_append_u8(&lbuf[0], &lpos, 48, 82) # R
+      rnd_append_u8(&lbuf[0], &lpos, 48, 58) # :
+      rnd_append_i32(&lbuf[0], &lpos, 48, hud.armor)
+      rnd_draw_text_bytes_argb(fa, @width, @height, pad + 6 * fscale, py + 9 * fscale, &lbuf[0], lpos, fscale, 0xFFE8F0F8, true)
+
+      rbuf = StaticArray[U8, 48].zero()
+      rpos: Usize = 0
+      rnd_append_u8(&rbuf[0], &rpos, 48, 65) # A
+      rnd_append_u8(&rbuf[0], &rpos, 48, 77) # M
+      rnd_append_u8(&rbuf[0], &rpos, 48, 77) # M
+      rnd_append_u8(&rbuf[0], &rpos, 48, 79) # O
+      rnd_append_u8(&rbuf[0], &rpos, 48, 58) # :
+      rnd_append_i32(&rbuf[0], &rpos, 48, hud.ammo)
+      rnd_draw_text_bytes_argb(fa, @width, @height, @width - panel_w - pad + 6 * fscale, py + 9 * fscale, &rbuf[0], rpos, fscale, 0xFFFFD84A, true)
+
+      # Key badges above right panel
+      badge_sz = 10 * fscale
+      by = py - badge_sz - 4 * fscale
+      bx = @width - pad - badge_sz
+      if hud.has_red_key
+        rnd_draw_rect_argb(fa, @width, @height, bx, by, badge_sz, badge_sz, 0xFFFF4040, 230)
+        bx -= badge_sz + 3 * fscale
+      end
+      if hud.has_yellow_key
+        rnd_draw_rect_argb(fa, @width, @height, bx, by, badge_sz, badge_sz, 0xFFFFD838, 230)
+        bx -= badge_sz + 3 * fscale
+      end
+      if hud.has_blue_key
+        rnd_draw_rect_argb(fa, @width, @height, bx, by, badge_sz, badge_sz, 0xFF38A8FF, 230)
+      end
+    end
+
+    # Subtle center crosshair when HUD is enabled
+    if hud.hud_mode != rt.hud_mode_none
+      cx = @width / 2
+      cy = @view_h / 2
+      arm = 3 * fscale
+      thick = fscale
+      if thick > 2 thick = 2 end
+      rnd_draw_rect_argb(fa, @width, @height, cx - arm, cy - (thick / 2), arm * 2 + 1, thick, 0xFFE8FFE8, 170)
+      rnd_draw_rect_argb(fa, @width, @height, cx - (thick / 2), cy - arm, thick, arm * 2 + 1, 0xFFE8FFE8, 170)
+    end
+
+    # Pickup/status message (top-left)
+    if hud.message.len > 0
+      rnd_draw_text_str_argb(fa, @width, @height, pad, pad, hud.message, fscale, 0xFFFFE680, true)
+    end
+
+    # Performance overlay (top-right)
+    if hud.show_perf
+      pbuf = StaticArray[U8, 64].zero()
+      ppos: Usize = 0
+      rnd_append_i32(&pbuf[0], &ppos, 64, hud.fps)
+      rnd_append_u8(&pbuf[0], &ppos, 64, 32)
+      rnd_append_u8(&pbuf[0], &ppos, 64, 70) # F
+      rnd_append_u8(&pbuf[0], &ppos, 64, 80) # P
+      rnd_append_u8(&pbuf[0], &ppos, 64, 83) # S
+      rnd_append_u8(&pbuf[0], &ppos, 64, 32)
+      rnd_append_i32(&pbuf[0], &ppos, 64, hud.frame_ms_x10 / 10)
+      rnd_append_u8(&pbuf[0], &ppos, 64, 46) # .
+      ms_frac = hud.frame_ms_x10 % 10
+      if ms_frac < 0 ms_frac = -ms_frac end
+      rnd_append_i32(&pbuf[0], &ppos, 64, ms_frac)
+      rnd_append_u8(&pbuf[0], &ppos, 64, 77) # M
+      rnd_append_u8(&pbuf[0], &ppos, 64, 83) # S
+      rnd_append_u8(&pbuf[0], &ppos, 64, 32)
+      rnd_append_i32(&pbuf[0], &ppos, 64, @width)
+      rnd_append_u8(&pbuf[0], &ppos, 64, 88) # X
+      rnd_append_i32(&pbuf[0], &ppos, 64, @height)
+
+      text_w = ppos.to_i32 * 6 * fscale
+      bx = @width - text_w - pad - 4 * fscale
+      rnd_draw_rect_argb(fa, @width, @height, bx - 4 * fscale, pad - 3 * fscale, text_w + 8 * fscale, 13 * fscale, 0xFF0A0E14, 175)
+      rnd_draw_text_bytes_argb(fa, @width, @height, bx, pad, &pbuf[0], ppos, fscale, 0xFF80FFB0, true)
+    end
+
+    # Boss health bar overlay (top-center, scales cleanly from 320x200 to 4K)
+    if hud.boss_active and hud.boss_max_hp > 0
+      bar_w = (@width * 48) / 100
+      if bar_w < 140 and @width > 160 bar_w = 140 end
+      max_bar_w = @width - pad * 2
+      if max_bar_w < 64 max_bar_w = 64 end
+      if bar_w > max_bar_w bar_w = max_bar_w end
+
+      border = 2 * fscale
+      bar_h = 10 * fscale
+      inner_w = bar_w - border * 2
+      if inner_w < 8 inner_w = 8 end
+
+      top_y = pad + 12 * fscale
+      bar_x = (@width - bar_w) / 2
+      bar_y = top_y + 9 * fscale
+
+      # Translucent dark header + bar backdrop
+      bg_h = 9 * fscale + bar_h + border * 2 + 6 * fscale
+      rnd_draw_rect_argb(fa, @width, @height, bar_x - 4 * fscale, top_y - 3 * fscale, bar_w + 8 * fscale, bg_h, 0xFF0A060A, 190)
+
+      # Boss title centered above bar
+      bname = hud.boss_name
+      if bname.len == 0
+        bname = "BOSS"
+      end
+      name_w = bname.len.to_i32 * 6 * fscale
+      name_x = (@width - name_w) / 2
+      rnd_draw_text_str_argb(fa, @width, @height, name_x, top_y, bname, fscale, 0xFFFFD88A, true)
+
+      # Dark crimson border + trough
+      rnd_draw_rect_argb(fa, @width, @height, bar_x, bar_y, bar_w, bar_h + border * 2, 0xFF3E1820, 255)
+      rnd_draw_rect_argb(fa, @width, @height, bar_x + border, bar_y + border, inner_w, bar_h, 0xFF18060A, 255)
+
+      # Crimson HP fill with top highlight and bottom shade
+      cur_hp = hud.boss_hp
+      if cur_hp < 0 cur_hp = 0 end
+      if cur_hp > hud.boss_max_hp cur_hp = hud.boss_max_hp end
+      fill_w = ((inner_w.to_i64 * cur_hp.to_i64) / hud.boss_max_hp.to_i64).to_i32
+      if cur_hp > 0 and fill_w < 1
+        fill_w = 1
+      end
+      if fill_w > 0
+        fx0 = bar_x + border
+        fy0 = bar_y + border
+        rnd_draw_rect_argb(fa, @width, @height, fx0, fy0, fill_w, bar_h, 0xFFD81E2A, 255)
+        hi_h = 2 * fscale
+        if hi_h > bar_h hi_h = bar_h end
+        rnd_draw_rect_argb(fa, @width, @height, fx0, fy0, fill_w, hi_h, 0xFFFF4A56, 220)
+        sh_y = fy0 + bar_h - hi_h
+        if sh_y > fy0
+          rnd_draw_rect_argb(fa, @width, @height, fx0, sh_y, fill_w, hi_h, 0xFF8A0E18, 220)
+        end
+      end
+
+      # Centered HP/MAX numeric readout inside the bar
+      hpbuf = StaticArray[U8, 32].zero()
+      hppos: Usize = 0
+      rnd_append_i32(&hpbuf[0], &hppos, 32, cur_hp)
+      rnd_append_u8(&hpbuf[0], &hppos, 32, 47) # '/'
+      rnd_append_i32(&hpbuf[0], &hppos, 32, hud.boss_max_hp)
+      hptw = hppos.to_i32 * 6 * fscale
+      hptx = (@width - hptw) / 2
+      hpty = bar_y + border + (bar_h - 7 * fscale) / 2
+      rnd_draw_text_bytes_argb(fa, @width, @height, hptx, hpty, &hpbuf[0], hppos, fscale, 0xFFFFFFFF, true)
+    end
+  end
+
+  # --- Core @[nogc] frame rasterization (called after cache pre-warming) ---
+
+  @[nogc]
+  def rasterize_frame_nogc(
+    arch: wad.WadArchive,
+    map: mapmod.MapData,
+    trig: fx.FineTrigTables,
+    cam: rt.CameraView,
+    hud: rt.HudView,
+    weapon_cache: I32,
+    flash_cache: I32,
+    stbar_cache: I32,
+    digit_cache: StaticArray[I32, 10],
+    prcnt_cache: I32,
+    face_cache: StaticArray[I32, 6],
+    key_cache: StaticArray[I32, 3],
+    wing_flat_idx: I32,
+    sky_tex_idx: I32
+  ) -> Void
+    fi_opt = @fb_idx
+    tc_opt = @top_clip
+    bc_opt = @bot_clip
+    wd_opt = @wall_depth
+    sd_opt = @solid_done
+    if fi_opt == nil or tc_opt == nil or bc_opt == nil or wd_opt == nil or sd_opt == nil
+      return
+    end
+    fi: Ptr[U8] = fi_opt
+    tc_arr: Ptr[I32] = tc_opt
+    bc_arr: Ptr[I32] = bc_opt
+    wd_arr: Ptr[F32] = wd_opt
+    sd_arr: Ptr[U8] = sd_opt
+
+    if hud.hud_mode == rt.hud_mode_classic
+      stbar_h = (@height * 32) / 200
+      if stbar_h < 16 stbar_h = 16 end
+      if stbar_h >= @height stbar_h = @height / 4 end
+      @view_h = @height - stbar_h
+    else
+      @view_h = @height
+    end
+
+    # Clear indexed framebuffer & column clip arrays
+    _ = omem.osm_mem_memset(fi, 0, @width.to_usize * @height.to_usize)
+    x: I32 = 0
+    while x < @width
+      xu = x.to_usize
+      tc_arr[xu] = 0
+      bc_arr[xu] = @view_h - 1
+      wd_arr[xu] = 1000000.0
+      sd_arr[xu] = 0
+      x += 1
+    end
+
+    @stats = rt.zero_render_stats()
+    @vp_count = 0
+    @masked_count = 0
+    @portal_clip_count = 0
+
+    # Set up Hor+ widescreen camera projection
+    @cam_x = fx.fixed_to_f64(cam.x)
+    @cam_y = fx.fixed_to_f64(cam.y)
+    @cam_z = fx.fixed_to_f64(cam.z)
+    @cam_angle = cam.angle
+    clamped_pitch = cam.pitch_px
+    if clamped_pitch > @height clamped_pitch = @height end
+    if clamped_pitch < -@height clamped_pitch = -@height end
+    @pitch_px = clamped_pitch
+    @cos_a = fx.fixed_to_f64(fx.fine_cos(trig, cam.angle))
+    @sin_a = fx.fixed_to_f64(fx.fine_sin(trig, cam.angle))
+    @half_w = @width.to_f64 * 0.5
+    @horizon_y = (@view_h.to_f64 * 0.5) + clamped_pitch.to_f64
+    # Constant vertical FOV across all aspect ratios (90 deg H at 4:3, ~106.3 deg H at 16:9)
+    @focal_x = @height.to_f64 * (2.0 / 3.0)
+    @focal_y = @focal_x
+    @extra_light = cam.extra_light
+    @fixed_colormap = cam.fixed_colormap
+    @sky_tex_idx = sky_tex_idx
+
+    # Front-to-back BSP traversal (handles 0-node single-subsector maps too)
+    if map.nodes.len == 0 or map.nodes.len > 32768
+      if map.subsectors.len > 0
+        self.render_subsector(arch, map, 0)
+      end
+    else
+      root_id = (map.nodes.len - 1).to_u16
+      self.render_bsp_node(arch, map, cam, root_id, 0)
+    end
+
+    # Flush accumulated ceiling/floor/sky visplanes
+    self.flush_visplanes(arch)
+
+    # Render distance-sorted sprites and deferred masked mid-textures
+    self.render_sprites_and_masked(arch)
+
+    # Draw first-person weapon PSprite (and optional muzzle flash)
+    # Standard WAD PSprites position patches in 320x200 virtual space via negative
+    # (-left_offset, -top_offset) coordinates; positive-offset procedural patches
+    # fall back to bottom-center anchoring with the flash centered at the barrel tip.
+    if weapon_cache >= 0 and weapon_cache.to_usize < @patch_cache.len
+      wp = @patch_cache[weapon_cache.to_usize].patch
+      wscale = @view_h.to_f64 / 168.0
+      dw = (wp.width.to_f64 * wscale).to_i32
+      dh = (wp.height.to_f64 * wscale).to_i32
+      dx0: I32 = 0
+      dy0: I32 = 0
+      if wp.left_offset <= 0 and wp.top_offset <= 0
+        virt_x = -wp.left_offset.to_f64
+        virt_y = -wp.top_offset.to_f64
+        dx0 = (@width.to_f64 * 0.5 + (virt_x - 160.0 + hud.weapon_bob_x.to_f64) * wscale).to_i32
+        dy0 = ((virt_y + hud.weapon_bob_y.to_f64) * wscale).to_i32
+      else
+        dx0 = (@width / 2) - (dw / 2) + (hud.weapon_bob_x.to_f64 * wscale).to_i32
+        dy0 = @view_h - dh + (hud.weapon_bob_y.to_f64 * wscale).to_i32
+      end
+
+      cam_sec = map.sector_at(cam.x, cam.y)
+      wlight: I32 = 192
+      if cam_sec >= 0 and cam_sec.to_usize < map.sectors.len
+        wlight = map.sectors[cam_sec.to_usize].light_level
+      end
+      wcm = rnd_colormap_for_light(wlight, @extra_light, @fixed_colormap, 0.0)
+      if flash_cache >= 0
+        wcm = 0
+        if @fixed_colormap >= 0 wcm = @fixed_colormap end
+      end
+      self.blit_patch_scaled_idx(arch, weapon_cache, dx0, dy0, dw, dh, @view_h, wcm)
+
+      if flash_cache >= 0 and flash_cache.to_usize < @patch_cache.len
+        fp = @patch_cache[flash_cache.to_usize].patch
+        fdw = (fp.width.to_f64 * wscale).to_i32
+        fdh = (fp.height.to_f64 * wscale).to_i32
+        fdx0: I32 = 0
+        fdy0: I32 = 0
+        if fp.left_offset <= 0 and fp.top_offset <= 0
+          fvirt_x = -fp.left_offset.to_f64
+          fvirt_y = -fp.top_offset.to_f64
+          fdx0 = (@width.to_f64 * 0.5 + (fvirt_x - 160.0 + hud.weapon_bob_x.to_f64) * wscale).to_i32
+          fdy0 = ((fvirt_y + hud.weapon_bob_y.to_f64) * wscale).to_i32
+        else
+          fdx0 = dx0 + (dw / 2) - (fdw / 2)
+          fdy0 = dy0 - (fdh / 2)
+        end
+        fcm: I32 = 0
+        if @fixed_colormap >= 0 fcm = @fixed_colormap end
+        self.blit_patch_scaled_idx(arch, flash_cache, fdx0, fdy0, fdw, fdh, @view_h, fcm)
+      end
+    end
+
+    # Draw classic STBAR + widescreen side wings onto indexed buffer
+    if hud.hud_mode == rt.hud_mode_classic
+      self.draw_classic_stbar_idx(arch, hud, stbar_cache, digit_cache, prcnt_cache, face_cache, key_cache, wing_flat_idx)
+    end
+
+    # Convert indexed framebuffer -> ARGB8888 (parallelized via OsmiumJobSystem at >= 1080p)
+    self.blit_palette_to_argb(arch, cam.palette_idx)
+
+    # Draw crisp ARGB8888 overlays (compact HUD, key badges, crosshair, messages, perf)
+    self.draw_argb_overlays(hud)
+  end
+
+  def render_frame(
+    arch: wad.WadArchive,
+    map: mapmod.MapData,
+    trig: fx.FineTrigTables,
+    cam: rt.CameraView,
+    sprites: Array[rt.SpriteRenderItem],
+    hud: rt.HudView
+  ) -> rt.RenderStats
+    if @width <= 0 or @height <= 0 or @fb_idx == nil or @fb_argb == nil
+      return rt.zero_render_stats()
+    end
+
+    # Pre-warm patch cache for sprites, weapon, and HUD before @[nogc] rasterization
+    view_h_eff = @height
+    if hud.hud_mode == rt.hud_mode_classic
+      stbar_h = (@height * 32) / 200
+      if stbar_h < 16 stbar_h = 16 end
+      if stbar_h >= @height stbar_h = @height / 4 end
+      view_h_eff = @height - stbar_h
+    end
+
+    cx_f = fx.fixed_to_f64(cam.x)
+    cy_f = fx.fixed_to_f64(cam.y)
+    cz_f = fx.fixed_to_f64(cam.z)
+    cos_a = fx.fixed_to_f64(fx.fine_cos(trig, cam.angle))
+    sin_a = fx.fixed_to_f64(fx.fine_sin(trig, cam.angle))
+    half_w = @width.to_f64 * 0.5
+    clamped_pitch = cam.pitch_px
+    if clamped_pitch > @height clamped_pitch = @height end
+    if clamped_pitch < -@height clamped_pitch = -@height end
+    horizon_y = (view_h_eff.to_f64 * 0.5) + clamped_pitch.to_f64
+    focal = @height.to_f64 * (2.0 / 3.0)
+
+    @vis_sprite_count = 0
+    si: Usize = 0
+    while si < sprites.len and @vis_sprite_count < max_vis_sprites
+      item = sprites[si]
+      dx = fx.fixed_to_f64(item.x) - cx_f
+      dy = fx.fixed_to_f64(item.y) - cy_f
+      tz = dx * cos_a + dy * sin_a
+      if tz >= 2.0
+        cidx = self.ensure_cached_patch(arch, item.lump_idx)
+        if cidx >= 0
+          pat = @patch_cache[cidx.to_usize].patch
+          if pat.width > 0 and pat.height > 0
+            tx = dx * sin_a - dy * cos_a
+            scx = half_w + (tx * focal) / tz
+            scale_mult = 1.0
+            if item.scale_pct > 0
+              scale_mult = item.scale_pct.to_f64 / 100.0
+            end
+            base_scale = focal / tz
+            px_scale = base_scale * scale_mult
+
+            x1_f = scx - pat.left_offset.to_f64 * px_scale
+            x2_f = scx + (pat.width - pat.left_offset).to_f64 * px_scale
+            x1 = rnd_floor_i32(x1_f)
+            x2 = rnd_floor_i32(x2_f) - 1
+
+            world_top = fx.fixed_to_f64(item.z) + pat.top_offset.to_f64 * scale_mult
+            world_bot = world_top - pat.height.to_f64 * scale_mult
+            y1_f = horizon_y - (world_top - cz_f) * base_scale
+            y2_f = horizon_y - (world_bot - cz_f) * base_scale
+            y1 = rnd_floor_i32(y1_f)
+            y2 = rnd_floor_i32(y2_f) - 1
+
+            if x2 >= 0 and x1 < @width and y2 >= 0 and y1 < view_h_eff and x2 >= x1 and y2 >= y1
+              du_dx = 1.0 / px_scale
+              dv_dy = 1.0 / px_scale
+              u_start = ((x1.to_f64 + 0.5) - x1_f) * du_dx
+              v_start = ((y1.to_f64 + 0.5) - y1_f) * dv_dy
+              @vis_sprites[@vis_sprite_count.to_usize] = VisSprite {
+                cache_idx: cidx,
+                depth: tz,
+                x1: x1,
+                x2: x2,
+                y1: y1,
+                y2: y2,
+                u_start: u_start,
+                du_dx: du_dx,
+                v_start: v_start,
+                dv_dy: dv_dy,
+                flip_x: item.flip_x,
+                light_level: item.light_level
+              }
+              @vis_sprite_count = @vis_sprite_count + 1
+            end
+          end
+        end
+      end
+      si += 1
+    end
+
+    weapon_cache = self.ensure_cached_patch(arch, hud.weapon_lump)
+    flash_cache = self.ensure_cached_patch(arch, hud.flash_lump)
+
+    # Refresh cached WAD HUD/sky handles only when the WAD resource counts change
+    if @cached_wad_lumps != arch.lumps.len or @cached_wad_tex != arch.textures.len or @cached_wad_flats != arch.flats.len
+      @cached_wad_lumps = arch.lumps.len
+      @cached_wad_tex = arch.textures.len
+      @cached_wad_flats = arch.flats.len
+      @cached_stbar_cache = self.ensure_cached_patch(arch, arch.find_lump("STBAR"))
+      digit_names: StaticArray[String, 10] = [
+        "STTNUM0", "STTNUM1", "STTNUM2", "STTNUM3", "STTNUM4",
+        "STTNUM5", "STTNUM6", "STTNUM7", "STTNUM8", "STTNUM9"
+      ]
+      di: Usize = 0
+      while di < 10
+        @cached_digit_cache[di] = self.ensure_cached_patch(arch, arch.find_lump(digit_names[di]))
+        di += 1
+      end
+      @cached_prcnt_cache = self.ensure_cached_patch(arch, arch.find_lump("STTPRCNT"))
+      face_names: StaticArray[String, 6] = [
+        "STFST01", "STFST11", "STFST21", "STFST31", "STFST41", "STFDEAD0"
+      ]
+      fi_c: Usize = 0
+      while fi_c < 6
+        @cached_face_cache[fi_c] = self.ensure_cached_patch(arch, arch.find_lump(face_names[fi_c]))
+        fi_c += 1
+      end
+      key_names: StaticArray[String, 3] = ["STKEYS0", "STKEYS1", "STKEYS2"]
+      ki_c: Usize = 0
+      while ki_c < 3
+        @cached_key_cache[ki_c] = self.ensure_cached_patch(arch, arch.find_lump(key_names[ki_c]))
+        ki_c += 1
+      end
+      @cached_wing_flat = arch.find_flat("FLOOR7_2")
+      if @cached_wing_flat < 0 @cached_wing_flat = arch.find_flat("GRNROCK") end
+      if @cached_wing_flat < 0 @cached_wing_flat = arch.find_flat("FLR_TILE") end
+      if @cached_wing_flat < 0 @cached_wing_flat = arch.find_flat("CEIL_MET") end
+      if @cached_wing_flat < 0 and arch.flats.len > 0 @cached_wing_flat = 0 end
+      @cached_sky_tex = arch.find_texture("SKY1")
+      if @cached_sky_tex < 0 @cached_sky_tex = arch.find_texture("RSKY1") end
+      @has_stbar_digits = @cached_digit_cache[0] >= 0
+    end
+
+    self.rasterize_frame_nogc(
+      arch,
+      map,
+      trig,
+      cam,
+      hud,
+      weapon_cache,
+      flash_cache,
+      @cached_stbar_cache,
+      @cached_digit_cache,
+      @cached_prcnt_cache,
+      @cached_face_cache,
+      @cached_key_cache,
+      @cached_wing_flat,
+      @cached_sky_tex
+    )
+    @stats
+  end
+
+  # --- Output presentation & image export ---
+
+  @[nogc]
+  def present_to_buffer(dst: Ptr[U32], dst_w: I32, dst_h: I32) -> Void
+    fa_opt = @fb_argb
+    if fa_opt == nil or @width <= 0 or @height <= 0 or dst_w <= 0 or dst_h <= 0
+      return
+    end
+    src: Ptr[U32] = fa_opt
+
+    if dst_w == @width and dst_h == @height
+      _ = rnd_memcpy(
+        bitcast[Ptr[U8]](dst),
+        bitcast[Ptr[U8]](src),
+        @width.to_usize * @height.to_usize * 4
+      )
+      return
+    end
+
+    # Aspect-correct nearest-neighbor scaling (pillarbox/letterbox if aspect differs)
+    src_aspect = @width.to_f64 / @height.to_f64
+    dst_aspect = dst_w.to_f64 / dst_h.to_f64
+    out_w = dst_w
+    out_h = dst_h
+    off_x: I32 = 0
+    off_y: I32 = 0
+    diff = src_aspect - dst_aspect
+    if diff < 0.0 diff = -diff end
+    if diff > 0.02
+      if dst_aspect > src_aspect
+        out_w = (dst_h.to_f64 * src_aspect + 0.5).to_i32
+        if out_w > dst_w out_w = dst_w end
+        if out_w < 1 out_w = 1 end
+        off_x = (dst_w - out_w) / 2
+      else
+        out_h = (dst_w.to_f64 / src_aspect + 0.5).to_i32
+        if out_h > dst_h out_h = dst_h end
+        if out_h < 1 out_h = 1 end
+        off_y = (dst_h - out_h) / 2
+      end
+      # Clear letterbox/pillarbox bars to opaque black
+      total = dst_w.to_usize * dst_h.to_usize
+      k: Usize = 0
+      while k < total
+        dst[k] = 0xFF000000
+        k += 1
+      end
+    end
+
+    sw = @width.to_usize
+    dw = dst_w.to_usize
+    x_step: I64 = ((@width.to_i64 << 16) / out_w.to_i64)
+    y_step: I64 = ((@height.to_i64 << 16) / out_h.to_i64)
+
+    sy_fp: I64 = 0
+    dy: I32 = 0
+    while dy < out_h
+      sy = (sy_fp >> 16).to_usize
+      if sy >= @height.to_usize sy = @height.to_usize - 1 end
+      src_row = sy * sw
+      dst_row = (dy + off_y).to_usize * dw + off_x.to_usize
+      sx_fp: I64 = 0
+      dx: I32 = 0
+      while dx < out_w
+        sx = (sx_fp >> 16).to_usize
+        if sx >= sw sx = sw - 1 end
+        dst[dst_row + dx.to_usize] = src[src_row + sx]
+        sx_fp += x_step
+        dx += 1
+      end
+      sy_fp += y_step
+      dy += 1
+    end
+  end
+
+  def save_png(path: String) -> Bool
+    fa_opt = @fb_argb
+    if fa_opt == nil or @width <= 0 or @height <= 0 or path.len == 0
+      return false
+    end
+    opng.osmium_h_png_save_argb_file(path.cstr, @width.to_u32, @height.to_u32, fa_opt) != 0
+  end
+
+  def save_ppm(path: String) -> Bool
+    fa_opt = @fb_argb
+    if fa_opt == nil or @width <= 0 or @height <= 0 or path.len == 0
+      return false
+    end
+    fa: Ptr[U32] = fa_opt
+
+    hdr = StaticArray[U8, 48].zero()
+    hpos: Usize = 0
+    rnd_append_u8(&hdr[0], &hpos, 48, 80) # P
+    rnd_append_u8(&hdr[0], &hpos, 48, 54) # 6
+    rnd_append_u8(&hdr[0], &hpos, 48, 10) # \n
+    rnd_append_i32(&hdr[0], &hpos, 48, @width)
+    rnd_append_u8(&hdr[0], &hpos, 48, 32) # ' '
+    rnd_append_i32(&hdr[0], &hpos, 48, @height)
+    rnd_append_u8(&hdr[0], &hpos, 48, 10) # \n
+    rnd_append_i32(&hdr[0], &hpos, 48, 255)
+    rnd_append_u8(&hdr[0], &hpos, 48, 10) # \n
+
+    px_cnt = @width.to_usize * @height.to_usize
+    total = hpos + px_cnt * 3
+    buf_opt = omem.osm_mem_malloc(total)
+    if buf_opt == nil
+      return false
+    end
+    buf: Ptr[U8] = buf_opt
+    _ = rnd_memcpy(buf, &hdr[0], hpos)
+
+    i: Usize = 0
+    while i < px_cnt
+      p = fa[i]
+      off = hpos + i * 3
+      buf[off + 0] = ((p >> 16) & 0xFF).to_u8
+      buf[off + 1] = ((p >> 8) & 0xFF).to_u8
+      buf[off + 2] = (p & 0xFF).to_u8
+      i += 1
+    end
+
+    ok = opng.osmium_h_write_file_bytes(path.cstr, buf, total) != 0
+    omem.osm_mem_free(buf_opt)
+    ok
+  end
+end

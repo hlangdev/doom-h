@@ -1,0 +1,12 @@
+[package]
+name = "redoubt"
+version = "0.1.0"
+license = "BSD-3-Clause"
+entry = "src/main.hln"
+opt = 2
+
+[dependencies]
+hlwin = "../hllibs/hlwin"
+hl_audio = "../hllibs/hl_audio"
+hl_gamepad = "../hllibs/hl_gamepad"
+hl_cli = "../hllibs/hl_cli"

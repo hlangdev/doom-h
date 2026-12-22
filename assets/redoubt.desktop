@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=redoubt
+GenericName=First-Person Shooter Engine
+Comment=Independent 2.5D WAD/BSP first-person engine written in H
+Exec=/opt/redoubt/bin/redoubt
+Icon=redoubt
+Terminal=false
+Categories=Game;ActionGame;
+Keywords=freedoom;fps;wad;game;
+StartupWMClass=redoubt

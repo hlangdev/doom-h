@@ -1,0 +1,3746 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Fixed 35 Hz interactive gameplay simulation: player movement,
+# weapons, hitscan/projectile combat, pickups, doors/lifts/crushers/lighting
+# sector thinkers, monster AI with infighting, and binary snapshot save/load.
+
+import "std/binary" as bin
+import "std/math" as math
+import "std/result" as res
+import "fixed" as fx
+import "wad" as wad
+import "map" as mapmod
+import "physics" as phys
+
+const ticrate: I32 = 35
+const max_ammo_bullets: I32 = 200
+const max_ammo_shells: I32 = 50
+const max_ammo_rockets: I32 = 50
+const max_ammo_cells: I32 = 300
+const snapshot_version: U32 = 1
+const thing_type_boss_base: I32 = 9001
+
+struct InputCmd
+  forward: F32
+  strafe: F32
+  turn_bam: I32
+  pitch_delta: I32
+  run: Bool
+  fire: Bool
+  use_pressed: Bool
+  weapon_select: I32
+end
+
+def empty_input_cmd() -> InputCmd
+  InputCmd {
+    forward: 0.0.to_f32,
+    strafe: 0.0.to_f32,
+    turn_bam: 0,
+    pitch_delta: 0,
+    run: false,
+    fire: false,
+    use_pressed: false,
+    weapon_select: 0
+  }
+end
+
+struct SoundEvent
+  sfx_name: String
+  x: fx.Fixed
+  y: fx.Fixed
+  from_player: Bool
+end
+
+enum WeaponKind
+  fist = 1
+  pistol = 2
+  shotgun = 3
+  chaingun = 4
+  rocket = 5
+  plasma = 6
+  bfg = 7
+  chainsaw = 8
+end
+
+enum ActorKind
+  player
+  zombieman
+  shotgunner
+  imp
+  demon
+  lost_soul
+  cacodemon
+  baron
+  barrel
+  pickup_medikit
+  pickup_stimpack
+  pickup_health_bonus
+  pickup_armor_green
+  pickup_armor_blue
+  pickup_clip
+  pickup_ammo_box
+  pickup_shells
+  pickup_shell_box
+  pickup_rocket
+  pickup_cells
+  pickup_shotgun
+  pickup_chaingun
+  pickup_rl
+  pickup_plasma
+  pickup_bfg
+  pickup_chainsaw
+  pickup_key_blue
+  pickup_key_yellow
+  pickup_key_red
+  decor
+end
+
+enum ActorState
+  idle
+  chase
+  attack
+  pain
+  dead
+  gibbed
+  removed
+end
+
+struct Actor
+  id: I32
+  kind: ActorKind
+  state: ActorState
+  x: fx.Fixed
+  y: fx.Fixed
+  z: fx.Fixed
+  vx: fx.Fixed
+  vy: fx.Fixed
+  vz: fx.Fixed
+  angle: fx.Bam
+  radius: fx.Fixed
+  height: fx.Fixed
+  health: I32
+  max_health: I32
+  state_tics: I32
+  anim_frame: I32
+  fire_flash_tics: I32
+  target_id: I32
+  pain_chance: I32
+  sprite_prefix: String
+  shootable: Bool
+  solid: Bool
+  count_kill: Bool
+  count_item: Bool
+  is_pickup: Bool
+  is_boss: Bool
+  boss_tier: I32
+  boss_name: String
+end
+
+struct Projectile
+  active: Bool
+  owner_id: I32
+  is_rocket: Bool
+  is_plasma: Bool
+  x: fx.Fixed
+  y: fx.Fixed
+  z: fx.Fixed
+  vx: fx.Fixed
+  vy: fx.Fixed
+  vz: fx.Fixed
+  damage: I32
+  splash_radius: fx.Fixed
+  sprite_prefix: String
+  ttl_tics: I32
+end
+
+struct EffectSprite
+  active: Bool
+  is_blood: Bool
+  x: fx.Fixed
+  y: fx.Fixed
+  z: fx.Fixed
+  vz: fx.Fixed
+  frame: I32
+  max_frame: I32
+  tics: I32
+end
+
+enum SectorThinkerKind
+  door_open_wait_close
+  door_open_stay
+  door_close
+  lift_lower_wait_raise
+  crusher
+  floor_lower_to_lowest
+  floor_raise_to_next
+  light_flicker
+  light_strobe
+end
+
+struct SectorThinker
+  active: Bool
+  sector_idx: I32
+  kind: SectorThinkerKind
+  phase: I32
+  speed: fx.Fixed
+  target_h: fx.Fixed
+  start_h: fx.Fixed
+  wait_tics: I32
+  timer: I32
+end
+
+struct PlayerState
+  x: fx.Fixed
+  y: fx.Fixed
+  z: fx.Fixed
+  vx: fx.Fixed
+  vy: fx.Fixed
+  vz: fx.Fixed
+  angle: fx.Bam
+  pitch_px: I32
+  view_z: fx.Fixed
+  bob_phase: F64
+  bob_amp: F64
+  health: I32
+  armor: I32
+  armor_type: I32
+  has_blue_key: Bool
+  has_yellow_key: Bool
+  has_red_key: Bool
+  ammo_bullets: I32
+  ammo_shells: I32
+  ammo_rockets: I32
+  ammo_cells: I32
+  owned_weapons: StaticArray[Bool, 9]
+  active_weapon: WeaponKind
+  weapon_cooldown: I32
+  flash_tics: I32
+  damage_tint: I32
+  pickup_tint: I32
+  radsuit_tics: I32
+  invuln_tics: I32
+  status_message: String
+  message_tics: I32
+  dead: Bool
+  exited_level: Bool
+  secret_exit: Bool
+  kills: I32
+  total_kills: I32
+  items: I32
+  total_items: I32
+  secrets: I32
+  total_secrets: I32
+  level_tics: I32
+end
+
+def weapon_to_i32(w: WeaponKind) -> I32
+  match w
+  when .fist     1
+  when .pistol   2
+  when .shotgun  3
+  when .chaingun 4
+  when .rocket   5
+  when .plasma   6
+  when .bfg      7
+  when .chainsaw 8
+  end
+end
+
+def weapon_from_i32(v: I32) -> WeaponKind
+  if v == 1 return WeaponKind.fist end
+  if v == 2 return WeaponKind.pistol end
+  if v == 3 return WeaponKind.shotgun end
+  if v == 4 return WeaponKind.chaingun end
+  if v == 5 return WeaponKind.rocket end
+  if v == 6 return WeaponKind.plasma end
+  if v == 7 return WeaponKind.bfg end
+  if v == 8 return WeaponKind.chainsaw end
+  WeaponKind.pistol
+end
+
+def actor_kind_to_i32(k: ActorKind) -> I32
+  match k
+  when .player              0
+  when .zombieman           1
+  when .shotgunner          2
+  when .imp                 3
+  when .demon               4
+  when .lost_soul           5
+  when .cacodemon           6
+  when .baron               7
+  when .barrel              8
+  when .pickup_medikit      9
+  when .pickup_stimpack     10
+  when .pickup_health_bonus 11
+  when .pickup_armor_green  12
+  when .pickup_armor_blue   13
+  when .pickup_clip         14
+  when .pickup_ammo_box     15
+  when .pickup_shells       16
+  when .pickup_shell_box    17
+  when .pickup_rocket       18
+  when .pickup_cells        19
+  when .pickup_shotgun      20
+  when .pickup_chaingun     21
+  when .pickup_rl           22
+  when .pickup_plasma       23
+  when .pickup_bfg          24
+  when .pickup_chainsaw     25
+  when .pickup_key_blue     26
+  when .pickup_key_yellow   27
+  when .pickup_key_red      28
+  when .decor               29
+  end
+end
+
+def actor_kind_from_i32(v: I32) -> ActorKind
+  if v == 0 return ActorKind.player end
+  if v == 1 return ActorKind.zombieman end
+  if v == 2 return ActorKind.shotgunner end
+  if v == 3 return ActorKind.imp end
+  if v == 4 return ActorKind.demon end
+  if v == 5 return ActorKind.lost_soul end
+  if v == 6 return ActorKind.cacodemon end
+  if v == 7 return ActorKind.baron end
+  if v == 8 return ActorKind.barrel end
+  if v == 9 return ActorKind.pickup_medikit end
+  if v == 10 return ActorKind.pickup_stimpack end
+  if v == 11 return ActorKind.pickup_health_bonus end
+  if v == 12 return ActorKind.pickup_armor_green end
+  if v == 13 return ActorKind.pickup_armor_blue end
+  if v == 14 return ActorKind.pickup_clip end
+  if v == 15 return ActorKind.pickup_ammo_box end
+  if v == 16 return ActorKind.pickup_shells end
+  if v == 17 return ActorKind.pickup_shell_box end
+  if v == 18 return ActorKind.pickup_rocket end
+  if v == 19 return ActorKind.pickup_cells end
+  if v == 20 return ActorKind.pickup_shotgun end
+  if v == 21 return ActorKind.pickup_chaingun end
+  if v == 22 return ActorKind.pickup_rl end
+  if v == 23 return ActorKind.pickup_plasma end
+  if v == 24 return ActorKind.pickup_bfg end
+  if v == 25 return ActorKind.pickup_chainsaw end
+  if v == 26 return ActorKind.pickup_key_blue end
+  if v == 27 return ActorKind.pickup_key_yellow end
+  if v == 28 return ActorKind.pickup_key_red end
+  ActorKind.decor
+end
+
+def actor_state_to_i32(s: ActorState) -> I32
+  match s
+  when .idle    0
+  when .chase   1
+  when .attack  2
+  when .pain    3
+  when .dead    4
+  when .gibbed  5
+  when .removed 6
+  end
+end
+
+def actor_state_from_i32(v: I32) -> ActorState
+  if v == 0 return ActorState.idle end
+  if v == 1 return ActorState.chase end
+  if v == 2 return ActorState.attack end
+  if v == 3 return ActorState.pain end
+  if v == 4 return ActorState.dead end
+  if v == 5 return ActorState.gibbed end
+  ActorState.removed
+end
+
+def thinker_kind_to_i32(k: SectorThinkerKind) -> I32
+  match k
+  when .door_open_wait_close  0
+  when .door_open_stay        1
+  when .door_close            2
+  when .lift_lower_wait_raise 3
+  when .crusher               4
+  when .floor_lower_to_lowest 5
+  when .floor_raise_to_next   6
+  when .light_flicker         7
+  when .light_strobe          8
+  end
+end
+
+def thinker_kind_from_i32(v: I32) -> SectorThinkerKind
+  if v == 0 return SectorThinkerKind.door_open_wait_close end
+  if v == 1 return SectorThinkerKind.door_open_stay end
+  if v == 2 return SectorThinkerKind.door_close end
+  if v == 3 return SectorThinkerKind.lift_lower_wait_raise end
+  if v == 4 return SectorThinkerKind.crusher end
+  if v == 5 return SectorThinkerKind.floor_lower_to_lowest end
+  if v == 6 return SectorThinkerKind.floor_raise_to_next end
+  if v == 7 return SectorThinkerKind.light_flicker end
+  SectorThinkerKind.light_strobe
+end
+
+def is_monster_kind(k: ActorKind) -> Bool
+  match k
+  when .zombieman  true
+  when .shotgunner true
+  when .imp        true
+  when .demon      true
+  when .lost_soul  true
+  when .cacodemon  true
+  when .baron      true
+  else             false
+  end
+end
+
+def death_max_frame(kind: ActorKind, gibbed: Bool) -> I32
+  match kind
+  when .zombieman
+    if gibbed return 8 end
+    4
+  when .shotgunner
+    if gibbed return 8 end
+    4
+  when .imp
+    if gibbed return 7 end
+    4
+  when .demon
+    5
+  when .cacodemon
+    5
+  when .baron
+    6
+  when .lost_soul
+    5
+  when .barrel
+    4
+  else
+    0
+  end
+end
+
+def frame_letter(idx: I32) -> String
+  if idx == 0 return "A" end
+  if idx == 1 return "B" end
+  if idx == 2 return "C" end
+  if idx == 3 return "D" end
+  if idx == 4 return "E" end
+  if idx == 5 return "F" end
+  if idx == 6 return "G" end
+  if idx == 7 return "H" end
+  if idx == 8 return "I" end
+  if idx == 9 return "J" end
+  if idx == 10 return "K" end
+  if idx == 11 return "L" end
+  if idx == 12 return "M" end
+  if idx == 13 return "N" end
+  if idx == 14 return "O" end
+  if idx == 15 return "P" end
+  if idx == 16 return "Q" end
+  if idx == 17 return "R" end
+  if idx == 18 return "S" end
+  if idx == 19 return "T" end
+  "U"
+end
+
+def actor_is_fullbright(actor: Actor) -> Bool
+  if actor.state == ActorState.removed
+    return false
+  end
+  if actor.fire_flash_tics > 0
+    return true
+  end
+  if actor.kind == ActorKind.barrel and actor.state == ActorState.dead
+    return true
+  end
+  if actor.kind == ActorKind.lost_soul
+    return true
+  end
+  false
+end
+
+def effect_sprite_name(eff: EffectSprite) -> String
+  f = eff.frame
+  if f < 0 f = 0 end
+  if f > eff.max_frame f = eff.max_frame end
+  if eff.is_blood
+    return "BLUD#{frame_letter(f)}0"
+  end
+  "PUFF#{frame_letter(f)}0"
+end
+
+def actor_sprite_name(actor: Actor) -> String
+  pfx = actor.sprite_prefix
+  if pfx.len == 0
+    pfx = "TROO"
+  end
+  if actor.is_pickup or actor.kind == ActorKind.decor
+    return "#{pfx}A0"
+  end
+  if actor.kind == ActorKind.barrel
+    if actor.state == ActorState.removed
+      return ""
+    end
+    if actor.state == ActorState.dead or actor.state == ActorState.gibbed
+      f = actor.anim_frame
+      if f < 0 f = 0 end
+      if f > 4 f = 4 end
+      return "BEXP#{frame_letter(f)}0"
+    end
+    return "#{pfx}A0"
+  end
+  match actor.state
+  when .idle
+    return "#{pfx}A0"
+  when .chase
+    if (actor.anim_frame & 1) == 0
+      return "#{pfx}A0"
+    end
+    return "#{pfx}B0"
+  when .attack
+    if actor.fire_flash_tics > 0
+      match actor.kind
+      when .imp   return "#{pfx}G0"
+      when .baron return "#{pfx}G0"
+      else        return "#{pfx}F0"
+      end
+    end
+    match actor.kind
+    when .imp   return "#{pfx}F0"
+    when .baron return "#{pfx}F0"
+    else        return "#{pfx}E0"
+    end
+  when .pain
+    return "#{pfx}G0"
+  when .dead
+    f = actor.anim_frame
+    mf = death_max_frame(actor.kind, false)
+    if f < 0 f = 0 end
+    if f > mf f = mf end
+    base: I32 = 7 # 'H' (POSS/SPOS: H..L)
+    match actor.kind
+    when .zombieman  base = 7  # H..L
+    when .shotgunner base = 7  # H..L
+    when .imp        base = 8  # I..M
+    when .demon      base = 8  # I..N
+    when .cacodemon  base = 6  # G..L
+    when .baron      base = 8  # I..O
+    when .lost_soul  base = 5  # F..K
+    else             base = 7
+    end
+    return "#{pfx}#{frame_letter(base + f)}0"
+  when .gibbed
+    f = actor.anim_frame
+    mf = death_max_frame(actor.kind, true)
+    if f < 0 f = 0 end
+    if f > mf f = mf end
+    base: I32 = 12 # 'M' (POSS/SPOS: M..U)
+    match actor.kind
+    when .zombieman  base = 12 # M..U
+    when .shotgunner base = 12 # M..U
+    when .imp        base = 13 # N..U
+    when .demon      base = 8  # I..N
+    when .cacodemon  base = 6  # G..L
+    when .baron      base = 8  # I..O
+    when .lost_soul  base = 5  # F..K
+    else             base = 12
+    end
+    return "#{pfx}#{frame_letter(base + f)}0"
+  when .removed
+    return ""
+  end
+end
+
+def resolve_actor_sprite_lump(actor: Actor, arch: wad.WadArchive) -> I32
+  if actor.state == ActorState.removed
+    return -1
+  end
+  primary = actor_sprite_name(actor)
+  if primary.len > 0
+    idx = arch.find_sprite_lump(primary)
+    if idx >= 0
+      return idx
+    end
+  end
+  pfx = actor.sprite_prefix
+  if pfx.len == 0
+    pfx = "TROO"
+  end
+  # Try species corpse frames before generic fallbacks (never fall back to upright A1 when a corpse exists)
+  if actor.state == ActorState.dead or actor.state == ActorState.gibbed
+    cands = ["#{pfx}O0", "#{pfx}N0", "#{pfx}M0", "#{pfx}L0", "#{pfx}C0", "TROOC0"]
+    i: Usize = 0
+    while i < cands.len
+      idx = arch.find_sprite_lump(cands[i])
+      if idx >= 0 return idx end
+      i += 1
+    end
+  end
+  if actor.state == ActorState.attack
+    if primary == "#{pfx}G0"
+      idx_g1 = arch.find_sprite_lump("#{pfx}G1")
+      if idx_g1 >= 0 return idx_g1 end
+      idx_f1 = arch.find_sprite_lump("#{pfx}F1")
+      if idx_f1 >= 0 return idx_f1 end
+    elsif primary == "#{pfx}F0"
+      idx_f1 = arch.find_sprite_lump("#{pfx}F1")
+      if idx_f1 >= 0 return idx_f1 end
+    end
+    idx_e1 = arch.find_sprite_lump("#{pfx}E1")
+    if idx_e1 >= 0 return idx_e1 end
+    idx_b0 = arch.find_sprite_lump("#{pfx}B0")
+    if idx_b0 >= 0 return idx_b0 end
+  end
+  if actor.state == ActorState.pain
+    idx_g1 = arch.find_sprite_lump("#{pfx}G1")
+    if idx_g1 >= 0 return idx_g1 end
+  end
+  fallbacks = ["#{pfx}A0", "#{pfx}A1", "#{pfx}B0", "#{pfx}B1", "TROOA0", "TROOB0"]
+  j: Usize = 0
+  while j < fallbacks.len
+    idx = arch.find_sprite_lump(fallbacks[j])
+    if idx >= 0
+      return idx
+    end
+    j += 1
+  end
+  -1
+end
+
+def default_player_state() -> PlayerState
+  owned = StaticArray[Bool, 9].zero()
+  owned[1] = true # Fist
+  owned[2] = true # Pistol
+  PlayerState {
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    angle: 0,
+    pitch_px: 0,
+    view_z: phys.eye_height,
+    bob_phase: 0.0,
+    bob_amp: 0.0,
+    health: 100,
+    armor: 0,
+    armor_type: 0,
+    has_blue_key: false,
+    has_yellow_key: false,
+    has_red_key: false,
+    ammo_bullets: 50,
+    ammo_shells: 0,
+    ammo_rockets: 0,
+    ammo_cells: 0,
+    owned_weapons: owned,
+    active_weapon: WeaponKind.pistol,
+    weapon_cooldown: 0,
+    flash_tics: 0,
+    damage_tint: 0,
+    pickup_tint: 0,
+    radsuit_tics: 0,
+    invuln_tics: 0,
+    status_message: "",
+    message_tics: 0,
+    dead: false,
+    exited_level: false,
+    secret_exit: false,
+    kills: 0,
+    total_kills: 0,
+    items: 0,
+    total_items: 0,
+    secrets: 0,
+    total_secrets: 0,
+    level_tics: 0
+  }
+end
+
+def push_u8(out: Array[U8], v: U8) -> Void
+  out.push(v)
+end
+
+def push_bool(out: Array[U8], v: Bool) -> Void
+  if v
+    out.push(1)
+  else
+    out.push(0)
+  end
+end
+
+def push_u32(out: Array[U8], v: U32) -> Void
+  out.push((v & 0xFF).to_u8)
+  out.push(((v >> 8) & 0xFF).to_u8)
+  out.push(((v >> 16) & 0xFF).to_u8)
+  out.push(((v >> 24) & 0xFF).to_u8)
+end
+
+def push_i32(out: Array[U8], v: I32) -> Void
+  push_u32(out, bitcast[U32](v))
+end
+
+def push_f64(out: Array[U8], v: F64) -> Void
+  bits = bitcast[U64](v)
+  push_u32(out, (bits & 0xFFFFFFFF).to_u32)
+  push_u32(out, ((bits >> 32) & 0xFFFFFFFF).to_u32)
+end
+
+def push_str(out: Array[U8], s: String) -> Void
+  push_u32(out, s.len.to_u32)
+  i: Usize = 0
+  while i < s.len
+    out.push(s[i])
+    i += 1
+  end
+end
+
+class SnapReader
+  buf: Slice[U8]
+  pos: Usize
+  failed: Bool
+
+  def initialize(@buf: Slice[U8])
+    @pos = 0
+    @failed = false
+  end
+
+  def read_u8() -> U8
+    if @failed or @pos + 1 > @buf.len
+      @failed = true
+      return 0
+    end
+    v = @buf[@pos]
+    @pos += 1
+    v
+  end
+
+  def read_bool() -> Bool
+    self.read_u8() != 0
+  end
+
+  def read_u32() -> U32
+    if @failed or @pos + 4 > @buf.len
+      @failed = true
+      return 0
+    end
+    v = bin.get_u32_le(@buf, @pos)
+    @pos += 4
+    v
+  end
+
+  def read_i32() -> I32
+    bitcast[I32](self.read_u32())
+  end
+
+  def read_f64() -> F64
+    lo = self.read_u32().to_u64
+    hi = self.read_u32().to_u64
+    bitcast[F64](lo | (hi << 32))
+  end
+
+  def read_str() -> String
+    n = self.read_u32().to_usize
+    if @failed or n > 65536 or @pos + n > @buf.len
+      @failed = true
+      return ""
+    end
+    arr = Array[U8].new()
+    i: Usize = 0
+    while i < n
+      arr.push(@buf[@pos + i])
+      i += 1
+    end
+    @pos += n
+    arr.as_slice.to_string
+  end
+end
+
+def parse_proc_floor_num(map_name: String) -> I32
+  if map_name.len < 5
+    return 0
+  end
+  if map_name[0] != 80 or map_name[1] != 82 or map_name[2] != 79 or map_name[3] != 67
+    return 0
+  end
+  acc: I64 = 0
+  i: Usize = 4
+  while i < map_name.len
+    ch = map_name[i]
+    if ch < 48 or ch > 57
+      return 0
+    end
+    acc = acc * 10 + (ch - 48).to_i64
+    if acc > 10000
+      return 10000
+    end
+    i += 1
+  end
+  acc.to_i32
+end
+
+class WorldState
+  map: mapmod.MapData
+  skill: I32
+  player: PlayerState
+  actors: Array[Actor]
+  projectiles: Array[Projectile]
+  effects: Array[EffectSprite]
+  thinkers: Array[SectorThinker]
+  sound_events: Array[SoundEvent]
+  rng_state: U32
+  extra_light: I32
+  next_actor_id: I32
+  sector_base_lights: Array[I32]
+
+  def initialize(@map: mapmod.MapData, @skill: I32)
+    @player = default_player_state()
+    @actors = Array[Actor].new()
+    @projectiles = Array[Projectile].new()
+    @effects = Array[EffectSprite].new()
+    @thinkers = Array[SectorThinker].new()
+    @sound_events = Array[SoundEvent].new()
+    @rng_state = 0x5EED1993
+    @extra_light = 0
+    @next_actor_id = 1
+    @sector_base_lights = Array[I32].new()
+    self.populate_from_map()
+  end
+
+  def rng_next() -> U32
+    @rng_state = @rng_state * 1664525 + 1013904223
+    @rng_state
+  end
+
+  def rng_byte() -> I32
+    ((self.rng_next() >> 16) & 0xFF).to_i32
+  end
+
+  def rng_range(lo: I32, hi: I32) -> I32
+    if hi <= lo
+      return lo
+    end
+    span = (hi - lo + 1).to_u32
+    lo + (((self.rng_next() >> 8) % span).to_i32)
+  end
+
+  def emit_sound(name: String, x: fx.Fixed, y: fx.Fixed, from_player: Bool) -> Void
+    @sound_events.push(SoundEvent {
+      sfx_name: name,
+      x: x,
+      y: y,
+      from_player: from_player
+    })
+  end
+
+  def set_message(msg: String) -> Void
+    p = @player
+    p.status_message = msg
+    p.message_tics = 105
+    @player = p
+  end
+
+  def skill_mask() -> U16
+    if @skill <= 2
+      return 0x0001
+    end
+    if @skill == 3
+      return 0x0002
+    end
+    0x0004
+  end
+
+  def populate_from_map() -> Void
+    # Scan sector specials for lighting thinkers and secret count
+    si: Usize = 0
+    while si < @map.sectors.len
+      sec = @map.sectors[si]
+      @sector_base_lights.push(sec.light_level)
+      if sec.special == 9
+        p = @player
+        p.total_secrets += 1
+        @player = p
+      elsif sec.special == 1 or sec.special == 17
+        @thinkers.push(SectorThinker {
+          active: true,
+          sector_idx: si.to_i32,
+          kind: SectorThinkerKind.light_flicker,
+          phase: 0,
+          speed: 0,
+          target_h: 0,
+          start_h: 0,
+          wait_tics: 8,
+          timer: 4
+        })
+      elsif sec.special == 2 or sec.special == 3 or sec.special == 4 or sec.special == 8 or sec.special == 12 or sec.special == 13
+        period: I32 = 35
+        if sec.special == 2 or sec.special == 4 or sec.special == 13
+          period = 15
+        end
+        @thinkers.push(SectorThinker {
+          active: true,
+          sector_idx: si.to_i32,
+          kind: SectorThinkerKind.light_strobe,
+          phase: 0,
+          speed: 0,
+          target_h: 0,
+          start_h: 0,
+          wait_tics: period,
+          timer: period
+        })
+      end
+      si += 1
+    end
+
+    smask = self.skill_mask()
+    ti: Usize = 0
+    while ti < @map.things.len
+      th = @map.things[ti]
+      sec_idx = @map.sector_at(th.x, th.y)
+      fz: fx.Fixed = 0
+      if sec_idx >= 0 and sec_idx.to_usize < @map.sectors.len
+        fz = @map.sectors[sec_idx.to_usize].floor_h
+      end
+
+      if th.thing_type == 1
+        p = @player
+        p.x = th.x
+        p.y = th.y
+        p.z = fz
+        p.angle = th.angle
+        p.view_z = fz + phys.eye_height
+        @player = p
+      elsif (th.flags & 0x0010) == 0 and ((th.flags & smask) != 0 or (th.flags & 0x0007) == 0)
+        self.spawn_thing(th, fz)
+      end
+      ti += 1
+    end
+  end
+
+  def spawn_thing(th: mapmod.ThingDef, floor_z: fx.Fixed) -> Void
+    tt = th.thing_type
+    # Skip non-player spawn markers (coop starts, deathmatch, teleport dest)
+    if tt == 2 or tt == 3 or tt == 4 or tt == 11 or tt == 14
+      return
+    end
+
+    kind = ActorKind.decor
+    rad = fx.fixed_from_i32(16)
+    ht = fx.fixed_from_i32(48)
+    hp: I32 = 0
+    pain: I32 = 0
+    pfx = "BAR1"
+    shootable = false
+    solid = false
+    ckill = false
+    citem = false
+    pickup = false
+    is_boss = false
+    boss_tier: I32 = 0
+    boss_name = ""
+
+    if tt == 3004
+      kind = ActorKind.zombieman; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(56)
+      hp = 20; pain = 200; pfx = "POSS"; shootable = true; solid = true; ckill = true
+    elsif tt == 9
+      kind = ActorKind.shotgunner; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(56)
+      hp = 30; pain = 170; pfx = "SPOS"; shootable = true; solid = true; ckill = true
+    elsif tt == 3001
+      kind = ActorKind.imp; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(56)
+      hp = 60; pain = 200; pfx = "TROO"; shootable = true; solid = true; ckill = true
+    elsif tt == 3002
+      kind = ActorKind.demon; rad = fx.fixed_from_i32(30); ht = fx.fixed_from_i32(56)
+      hp = 150; pain = 180; pfx = "SARG"; shootable = true; solid = true; ckill = true
+    elsif tt == 3006
+      kind = ActorKind.lost_soul; rad = fx.fixed_from_i32(16); ht = fx.fixed_from_i32(56)
+      hp = 100; pain = 256; pfx = "SKUL"; shootable = true; solid = true
+    elsif tt == 3005
+      kind = ActorKind.cacodemon; rad = fx.fixed_from_i32(31); ht = fx.fixed_from_i32(56)
+      hp = 400; pain = 128; pfx = "HEAD"; shootable = true; solid = true; ckill = true
+    elsif tt == 3003
+      kind = ActorKind.baron; rad = fx.fixed_from_i32(24); ht = fx.fixed_from_i32(64)
+      hp = 1000; pain = 50; pfx = "BOSS"; shootable = true; solid = true; ckill = true
+    elsif tt == 9001
+      kind = ActorKind.baron; rad = fx.fixed_from_i32(28); ht = fx.fixed_from_i32(72)
+      hp = 550; pain = 28; pfx = "BOSS"; shootable = true; solid = true; ckill = true
+      is_boss = true; boss_tier = 1; boss_name = "DREAD WARDEN"
+    elsif tt == 9002
+      kind = ActorKind.baron; rad = fx.fixed_from_i32(28); ht = fx.fixed_from_i32(72)
+      hp = 850; pain = 24; pfx = "BOSS"; shootable = true; solid = true; ckill = true
+      is_boss = true; boss_tier = 2; boss_name = "IRON WARLORD"
+    elsif tt == 9003
+      kind = ActorKind.baron; rad = fx.fixed_from_i32(30); ht = fx.fixed_from_i32(76)
+      hp = 1150; pain = 20; pfx = "BOSS"; shootable = true; solid = true; ckill = true
+      is_boss = true; boss_tier = 3; boss_name = "CYBER ARCHON"
+    elsif tt >= 9004 and tt <= 9099
+      kind = ActorKind.baron; rad = fx.fixed_from_i32(30); ht = fx.fixed_from_i32(76)
+      extra = tt - 9004
+      pfloor = parse_proc_floor_num(@map.name)
+      if extra == 0 and pfloor > 4
+        extra = pfloor - 4
+      end
+      hp = 1400 + 300 * extra
+      pain = 16; pfx = "BOSS"; shootable = true; solid = true; ckill = true
+      is_boss = true; boss_tier = 4; boss_name = "VOID OVERLORD"
+    elsif tt == 2035
+      kind = ActorKind.barrel; rad = fx.fixed_from_i32(10); ht = fx.fixed_from_i32(42)
+      hp = 20; pain = 0; pfx = "BAR1"; shootable = true; solid = true
+    elsif tt == 2012
+      kind = ActorKind.pickup_medikit; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "MEDI"; pickup = true
+    elsif tt == 2011
+      kind = ActorKind.pickup_stimpack; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "STIM"; pickup = true
+    elsif tt == 2014
+      kind = ActorKind.pickup_health_bonus; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "BON1"; pickup = true; citem = true
+    elsif tt == 2018
+      kind = ActorKind.pickup_armor_green; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "ARM1"; pickup = true
+    elsif tt == 2019
+      kind = ActorKind.pickup_armor_blue; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "ARM2"; pickup = true
+    elsif tt == 2007
+      kind = ActorKind.pickup_clip; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "CLIP"; pickup = true
+    elsif tt == 2048
+      kind = ActorKind.pickup_ammo_box; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "AMMO"; pickup = true
+    elsif tt == 2008
+      kind = ActorKind.pickup_shells; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "SHEL"; pickup = true
+    elsif tt == 2049
+      kind = ActorKind.pickup_shell_box; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "SBOX"; pickup = true
+    elsif tt == 2010 or tt == 2046
+      kind = ActorKind.pickup_rocket; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "ROCK"; pickup = true
+    elsif tt == 2047 or tt == 17
+      kind = ActorKind.pickup_cells; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "CELL"; pickup = true
+    elsif tt == 2001
+      kind = ActorKind.pickup_shotgun; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "SHOT"; pickup = true
+    elsif tt == 2002
+      kind = ActorKind.pickup_chaingun; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "MGUN"; pickup = true
+    elsif tt == 2003
+      kind = ActorKind.pickup_rl; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "LAUN"; pickup = true
+    elsif tt == 2004
+      kind = ActorKind.pickup_plasma; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "PLAS"; pickup = true
+    elsif tt == 2006
+      kind = ActorKind.pickup_bfg; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "BFUG"; pickup = true
+    elsif tt == 2005
+      kind = ActorKind.pickup_chainsaw; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "CSAW"; pickup = true
+    elsif tt == 5 or tt == 40
+      kind = ActorKind.pickup_key_blue; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "BKEY"; pickup = true
+    elsif tt == 6 or tt == 39
+      kind = ActorKind.pickup_key_yellow; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "YKEY"; pickup = true
+    elsif tt == 13 or tt == 38
+      kind = ActorKind.pickup_key_red; rad = fx.fixed_from_i32(20); ht = fx.fixed_from_i32(16)
+      pfx = "RKEY"; pickup = true
+    end
+
+    aid = @next_actor_id
+    @next_actor_id += 1
+    @actors.push(Actor {
+      id: aid,
+      kind: kind,
+      state: ActorState.idle,
+      x: th.x,
+      y: th.y,
+      z: floor_z,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      angle: th.angle,
+      radius: rad,
+      height: ht,
+      health: hp,
+      max_health: hp,
+      state_tics: 10,
+      anim_frame: 0,
+      fire_flash_tics: 0,
+      target_id: -1,
+      pain_chance: pain,
+      sprite_prefix: pfx,
+      shootable: shootable,
+      solid: solid,
+      count_kill: ckill,
+      count_item: citem,
+      is_pickup: pickup,
+      is_boss: is_boss,
+      boss_tier: boss_tier,
+      boss_name: boss_name
+    })
+
+    if ckill
+      p = @player
+      p.total_kills += 1
+      @player = p
+    end
+    if citem
+      p = @player
+      p.total_items += 1
+      @player = p
+    end
+  end
+
+  def has_live_boss() -> Bool
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.is_boss and a.health > 0 and a.state != ActorState.dead and a.state != ActorState.gibbed and a.state != ActorState.removed
+        return true
+      end
+      i += 1
+    end
+    false
+  end
+
+  def boss_hp() -> I32
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.is_boss and a.health > 0 and a.state != ActorState.dead and a.state != ActorState.gibbed and a.state != ActorState.removed
+        return a.health
+      end
+      i += 1
+    end
+    0
+  end
+
+  def boss_max_hp() -> I32
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.is_boss and a.health > 0 and a.state != ActorState.dead and a.state != ActorState.gibbed and a.state != ActorState.removed
+        return a.max_health
+      end
+      i += 1
+    end
+    0
+  end
+
+  def active_boss_name() -> String
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.is_boss and a.health > 0 and a.state != ActorState.dead and a.state != ActorState.gibbed and a.state != ActorState.removed
+        if a.boss_name.len > 0
+          return a.boss_name
+        end
+        return "BOSS"
+      end
+      i += 1
+    end
+    ""
+  end
+
+  def boss_is_engaged() -> Bool
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.is_boss and a.health > 0 and a.state != ActorState.dead and a.state != ActorState.gibbed and a.state != ActorState.removed
+        if a.state != ActorState.idle or a.health < a.max_health
+          return true
+        end
+        d = fx.approx_dist(@player.x - a.x, @player.y - a.y)
+        if d < fx.fixed_from_i32(768)
+          if phys.check_line_of_sight(@map, a.x, a.y, a.z + fx.fixed_from_i32(40), @player.x, @player.y, @player.z + phys.eye_height)
+            return true
+          end
+        end
+      end
+      i += 1
+    end
+    false
+  end
+
+  def wake_live_bosses() -> Void
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.is_boss and a.health > 0 and a.state == ActorState.idle
+        a.state = ActorState.chase
+        a.target_id = 0
+        a.state_tics = 8
+        @actors[i] = a
+        self.emit_sound("DSPOSIT1", a.x, a.y, false)
+      end
+      i += 1
+    end
+  end
+
+  def scale_boss_for_floor(floor_num: I32) -> Void
+    fl = floor_num
+    if fl < 1 fl = 1 end
+    tier: I32 = fl
+    if tier > 4 tier = 4 end
+    hp: I32 = 550
+    bname = "DREAD WARDEN"
+    if fl == 2
+      hp = 850
+      bname = "IRON WARLORD"
+    elsif fl == 3
+      hp = 1150
+      bname = "CYBER ARCHON"
+    elsif fl >= 4
+      hp = 1400 + 300 * (fl - 4)
+      bname = "VOID OVERLORD"
+    end
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.is_boss
+        a.boss_tier = tier
+        a.boss_name = bname
+        a.health = hp
+        a.max_health = hp
+        @actors[i] = a
+      end
+      i += 1
+    end
+  end
+
+  def apply_player_carryover(prev: PlayerState) -> Void
+    p = @player
+    wi: Usize = 0
+    while wi < 9
+      p.owned_weapons[wi] = prev.owned_weapons[wi]
+      wi += 1
+    end
+    p.owned_weapons[1] = true
+    p.owned_weapons[2] = true
+    p.active_weapon = prev.active_weapon
+    p.ammo_bullets = prev.ammo_bullets
+    p.ammo_shells = prev.ammo_shells
+    p.ammo_rockets = prev.ammo_rockets
+    p.ammo_cells = prev.ammo_cells
+    p.armor = prev.armor
+    p.armor_type = prev.armor_type
+    hp = prev.health
+    if hp < 60
+      hp = 60
+    end
+    p.health = hp
+    p.has_blue_key = false
+    p.has_yellow_key = false
+    p.has_red_key = false
+    p.kills = 0
+    p.items = 0
+    p.secrets = 0
+    p.level_tics = 0
+    p.exited_level = false
+    p.secret_exit = false
+    p.dead = false
+    p.damage_tint = 0
+    p.pickup_tint = 0
+    @player = p
+  end
+
+  def lowest_adjacent_ceiling(sec_idx: I32) -> fx.Fixed
+    found = false
+    lowest = fx.fixed_max
+    i: Usize = 0
+    while i < @map.linedefs.len
+      ld = @map.linedefs[i]
+      if ld.front_sector == sec_idx and ld.back_sector >= 0 and ld.back_sector != sec_idx
+        ch = @map.sectors[ld.back_sector.to_usize].ceil_h
+        if !found or ch < lowest
+          lowest = ch
+          found = true
+        end
+      elsif ld.back_sector == sec_idx and ld.front_sector >= 0 and ld.front_sector != sec_idx
+        ch = @map.sectors[ld.front_sector.to_usize].ceil_h
+        if !found or ch < lowest
+          lowest = ch
+          found = true
+        end
+      end
+      i += 1
+    end
+    if found
+      return lowest
+    end
+    if sec_idx >= 0 and sec_idx.to_usize < @map.sectors.len
+      return @map.sectors[sec_idx.to_usize].ceil_h + fx.fixed_from_i32(128)
+    end
+    fx.fixed_from_i32(128)
+  end
+
+  def lowest_adjacent_floor(sec_idx: I32) -> fx.Fixed
+    found = false
+    lowest = fx.fixed_max
+    i: Usize = 0
+    while i < @map.linedefs.len
+      ld = @map.linedefs[i]
+      if ld.front_sector == sec_idx and ld.back_sector >= 0 and ld.back_sector != sec_idx
+        fh = @map.sectors[ld.back_sector.to_usize].floor_h
+        if !found or fh < lowest
+          lowest = fh
+          found = true
+        end
+      elsif ld.back_sector == sec_idx and ld.front_sector >= 0 and ld.front_sector != sec_idx
+        fh = @map.sectors[ld.front_sector.to_usize].floor_h
+        if !found or fh < lowest
+          lowest = fh
+          found = true
+        end
+      end
+      i += 1
+    end
+    if found
+      return lowest
+    end
+    if sec_idx >= 0 and sec_idx.to_usize < @map.sectors.len
+      return @map.sectors[sec_idx.to_usize].floor_h
+    end
+    0
+  end
+
+  def next_higher_adjacent_floor(sec_idx: I32) -> fx.Fixed
+    cur_h: fx.Fixed = 0
+    if sec_idx >= 0 and sec_idx.to_usize < @map.sectors.len
+      cur_h = @map.sectors[sec_idx.to_usize].floor_h
+    end
+    found = false
+    best = fx.fixed_max
+    i: Usize = 0
+    while i < @map.linedefs.len
+      ld = @map.linedefs[i]
+      other: I32 = -1
+      if ld.front_sector == sec_idx and ld.back_sector >= 0 and ld.back_sector != sec_idx
+        other = ld.back_sector
+      elsif ld.back_sector == sec_idx and ld.front_sector >= 0 and ld.front_sector != sec_idx
+        other = ld.front_sector
+      end
+      if other >= 0
+        fh = @map.sectors[other.to_usize].floor_h
+        if fh > cur_h and (!found or fh < best)
+          best = fh
+          found = true
+        end
+      end
+      i += 1
+    end
+    if found
+      return best
+    end
+    cur_h
+  end
+
+  def sector_has_active_mover(sec_idx: I32) -> Bool
+    i: Usize = 0
+    while i < @thinkers.len
+      tk = @thinkers[i]
+      if tk.active and tk.sector_idx == sec_idx
+        if tk.kind != SectorThinkerKind.light_flicker and tk.kind != SectorThinkerKind.light_strobe
+          return true
+        end
+      end
+      i += 1
+    end
+    false
+  end
+
+  def sector_center_x(sec_idx: I32) -> fx.Fixed
+    sum: F64 = 0.0
+    cnt: F64 = 0.0
+    i: Usize = 0
+    while i < @map.linedefs.len
+      ld = @map.linedefs[i]
+      if ld.front_sector == sec_idx or ld.back_sector == sec_idx
+        va = @map.vertices[ld.v1.to_usize]
+        vb = @map.vertices[ld.v2.to_usize]
+        sum += fx.fixed_to_f64(va.x) + fx.fixed_to_f64(vb.x)
+        cnt += 2.0
+      end
+      i += 1
+    end
+    if cnt > 0.0
+      return fx.fixed_from_f64(sum / cnt)
+    end
+    @player.x
+  end
+
+  def sector_center_y(sec_idx: I32) -> fx.Fixed
+    sum: F64 = 0.0
+    cnt: F64 = 0.0
+    i: Usize = 0
+    while i < @map.linedefs.len
+      ld = @map.linedefs[i]
+      if ld.front_sector == sec_idx or ld.back_sector == sec_idx
+        va = @map.vertices[ld.v1.to_usize]
+        vb = @map.vertices[ld.v2.to_usize]
+        sum += fx.fixed_to_f64(va.y) + fx.fixed_to_f64(vb.y)
+        cnt += 2.0
+      end
+      i += 1
+    end
+    if cnt > 0.0
+      return fx.fixed_from_f64(sum / cnt)
+    end
+    @player.y
+  end
+
+  def start_door(sec_idx: I32, kind: SectorThinkerKind, speed: fx.Fixed) -> Bool
+    if sec_idx < 0 or sec_idx.to_usize >= @map.sectors.len
+      return false
+    end
+    # If door is already closing, reverse it back open
+    i: Usize = 0
+    while i < @thinkers.len
+      tk = @thinkers[i]
+      if tk.active and tk.sector_idx == sec_idx and tk.kind == SectorThinkerKind.door_open_wait_close
+        if tk.phase == 2
+          tk.phase = 0
+          @thinkers[i] = tk
+          self.emit_sound("DSDOROPN", self.sector_center_x(sec_idx), self.sector_center_y(sec_idx), false)
+          return true
+        end
+        return false
+      end
+      i += 1
+    end
+    if self.sector_has_active_mover(sec_idx)
+      return false
+    end
+
+    sec = @map.sectors[sec_idx.to_usize]
+    target = self.lowest_adjacent_ceiling(sec_idx) - fx.fixed_from_i32(4)
+    if kind == SectorThinkerKind.door_close
+      target = sec.floor_h
+      self.emit_sound("DSDORCLS", self.sector_center_x(sec_idx), self.sector_center_y(sec_idx), false)
+    else
+      self.emit_sound("DSDOROPN", self.sector_center_x(sec_idx), self.sector_center_y(sec_idx), false)
+    end
+    @thinkers.push(SectorThinker {
+      active: true,
+      sector_idx: sec_idx,
+      kind: kind,
+      phase: 0,
+      speed: speed,
+      target_h: target,
+      start_h: sec.floor_h,
+      wait_tics: 150,
+      timer: 0
+    })
+    true
+  end
+
+  def start_lift(sec_idx: I32) -> Bool
+    if sec_idx < 0 or sec_idx.to_usize >= @map.sectors.len
+      return false
+    end
+    if self.sector_has_active_mover(sec_idx)
+      return false
+    end
+    sec = @map.sectors[sec_idx.to_usize]
+    target = self.lowest_adjacent_floor(sec_idx)
+    if target >= sec.floor_h
+      return false
+    end
+    @thinkers.push(SectorThinker {
+      active: true,
+      sector_idx: sec_idx,
+      kind: SectorThinkerKind.lift_lower_wait_raise,
+      phase: 0,
+      speed: fx.fixed_from_i32(4),
+      target_h: target,
+      start_h: sec.floor_h,
+      wait_tics: 105,
+      timer: 0
+    })
+    self.emit_sound("DSPSTART", self.sector_center_x(sec_idx), self.sector_center_y(sec_idx), false)
+    true
+  end
+
+  def start_floor_move(sec_idx: I32, kind: SectorThinkerKind) -> Bool
+    if sec_idx < 0 or sec_idx.to_usize >= @map.sectors.len
+      return false
+    end
+    if self.sector_has_active_mover(sec_idx)
+      return false
+    end
+    sec = @map.sectors[sec_idx.to_usize]
+    target = sec.floor_h
+    if kind == SectorThinkerKind.floor_lower_to_lowest
+      target = self.lowest_adjacent_floor(sec_idx)
+    elsif kind == SectorThinkerKind.floor_raise_to_next
+      target = self.next_higher_adjacent_floor(sec_idx)
+    end
+    @thinkers.push(SectorThinker {
+      active: true,
+      sector_idx: sec_idx,
+      kind: kind,
+      phase: 0,
+      speed: fx.fixed_from_i32(2),
+      target_h: target,
+      start_h: sec.floor_h,
+      wait_tics: 0,
+      timer: 0
+    })
+    true
+  end
+
+  def start_crusher(sec_idx: I32) -> Bool
+    if sec_idx < 0 or sec_idx.to_usize >= @map.sectors.len
+      return false
+    end
+    if self.sector_has_active_mover(sec_idx)
+      return false
+    end
+    sec = @map.sectors[sec_idx.to_usize]
+    @thinkers.push(SectorThinker {
+      active: true,
+      sector_idx: sec_idx,
+      kind: SectorThinkerKind.crusher,
+      phase: 0,
+      speed: fx.fixed_from_i32(2),
+      target_h: sec.floor_h + fx.fixed_from_i32(8),
+      start_h: sec.ceil_h,
+      wait_tics: 0,
+      timer: 0
+    })
+    true
+  end
+
+  def trigger_tagged_sectors(tag: I32, kind: SectorThinkerKind, speed: fx.Fixed) -> Bool
+    if tag == 0
+      return false
+    end
+    any = false
+    si: Usize = 0
+    while si < @map.sectors.len
+      if @map.sectors[si].tag == tag
+        ok = false
+        if kind == SectorThinkerKind.door_open_wait_close or kind == SectorThinkerKind.door_open_stay or kind == SectorThinkerKind.door_close
+          ok = self.start_door(si.to_i32, kind, speed)
+        elsif kind == SectorThinkerKind.lift_lower_wait_raise
+          ok = self.start_lift(si.to_i32)
+        elsif kind == SectorThinkerKind.crusher
+          ok = self.start_crusher(si.to_i32)
+        else
+          ok = self.start_floor_move(si.to_i32, kind)
+        end
+        if ok any = true end
+      end
+      si += 1
+    end
+    any
+  end
+
+  def trigger_teleport(tag: I32) -> Bool
+    if tag == 0
+      return false
+    end
+    ti: Usize = 0
+    while ti < @map.things.len
+      th = @map.things[ti]
+      if th.thing_type == 14
+        sec = @map.sector_at(th.x, th.y)
+        if sec >= 0 and sec.to_usize < @map.sectors.len and @map.sectors[sec.to_usize].tag == tag
+          fz = @map.sectors[sec.to_usize].floor_h
+          p = @player
+          p.x = th.x
+          p.y = th.y
+          p.z = fz
+          p.vx = 0
+          p.vy = 0
+          p.vz = 0
+          p.angle = th.angle
+          p.view_z = fz + phys.eye_height
+          @player = p
+          self.emit_sound("DSTELEPT", th.x, th.y, true)
+          return true
+        end
+      end
+      ti += 1
+    end
+    false
+  end
+
+  def clear_linedef_special(ld_idx: I32) -> Void
+    if ld_idx >= 0 and ld_idx.to_usize < @map.linedefs.len
+      ld = @map.linedefs[ld_idx.to_usize]
+      ld.special = 0
+      @map.linedefs[ld_idx.to_usize] = ld
+    end
+  end
+
+  def sector_overlaps_player(sec_idx: I32) -> Bool
+    if sec_idx < 0 or sec_idx.to_usize >= @map.sectors.len
+      return false
+    end
+    if @map.sector_at(@player.x, @player.y) == sec_idx
+      return true
+    end
+    px_f = fx.fixed_to_f64(@player.x)
+    py_f = fx.fixed_to_f64(@player.y)
+    r_f = fx.fixed_to_f64(phys.player_radius)
+    r_sq = r_f * r_f
+    li: Usize = 0
+    while li < @map.linedefs.len
+      ld = @map.linedefs[li]
+      if ld.front_sector == sec_idx or ld.back_sector == sec_idx
+        va = @map.vertices[ld.v1.to_usize]
+        vb = @map.vertices[ld.v2.to_usize]
+        d_sq = phys.point_to_seg_dist_sq(
+          px_f, py_f,
+          fx.fixed_to_f64(va.x), fx.fixed_to_f64(va.y),
+          fx.fixed_to_f64(vb.x), fx.fixed_to_f64(vb.y)
+        )
+        if d_sq < r_sq
+          return true
+        end
+      end
+      li += 1
+    end
+    false
+  end
+
+  def activate_use_linedef(ld_idx: I32) -> Bool
+    if ld_idx < 0 or ld_idx.to_usize >= @map.linedefs.len
+      return false
+    end
+    ld = @map.linedefs[ld_idx.to_usize]
+    sp = ld.special
+    if sp == 0
+      return false
+    end
+
+    # Manual doors always require a 2-sided linedef with a valid back sector
+    door_sec = ld.back_sector
+
+    if sp == 1
+      return self.start_door(door_sec, SectorThinkerKind.door_open_wait_close, fx.fixed_from_i32(2))
+    elsif sp == 26 or sp == 32
+      if !@player.has_blue_key
+        self.set_message("You need a blue key")
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        return false
+      end
+      dk = SectorThinkerKind.door_open_wait_close
+      if sp == 32
+        dk = SectorThinkerKind.door_open_stay
+      end
+      ok = self.start_door(door_sec, dk, fx.fixed_from_i32(2))
+      if ok and sp == 32 self.clear_linedef_special(ld_idx) end
+      return ok
+    elsif sp == 27 or sp == 34
+      if !@player.has_yellow_key
+        self.set_message("You need a yellow key")
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        return false
+      end
+      dk = SectorThinkerKind.door_open_wait_close
+      if sp == 34
+        dk = SectorThinkerKind.door_open_stay
+      end
+      ok = self.start_door(door_sec, dk, fx.fixed_from_i32(2))
+      if ok and sp == 34 self.clear_linedef_special(ld_idx) end
+      return ok
+    elsif sp == 28 or sp == 33
+      if !@player.has_red_key
+        self.set_message("You need a red key")
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        return false
+      end
+      dk = SectorThinkerKind.door_open_wait_close
+      if sp == 33
+        dk = SectorThinkerKind.door_open_stay
+      end
+      ok = self.start_door(door_sec, dk, fx.fixed_from_i32(2))
+      if ok and sp == 33 self.clear_linedef_special(ld_idx) end
+      return ok
+    elsif sp == 31
+      ok = self.start_door(door_sec, SectorThinkerKind.door_open_stay, fx.fixed_from_i32(2))
+      if ok self.clear_linedef_special(ld_idx) end
+      return ok
+    elsif sp == 11
+      if self.has_live_boss()
+        self.set_message("DEFEAT THE BOSS TO UNLOCK EXIT!")
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        self.wake_live_bosses()
+        return false
+      end
+      p = @player
+      p.exited_level = true
+      @player = p
+      self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+      self.clear_linedef_special(ld_idx)
+      return true
+    elsif sp == 51
+      if self.has_live_boss()
+        self.set_message("DEFEAT THE BOSS TO UNLOCK EXIT!")
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        self.wake_live_bosses()
+        return false
+      end
+      p = @player
+      p.exited_level = true
+      p.secret_exit = true
+      @player = p
+      self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+      self.clear_linedef_special(ld_idx)
+      return true
+    elsif sp == 29
+      ok = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.door_open_wait_close, fx.fixed_from_i32(2))
+      if ok
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        self.clear_linedef_special(ld_idx)
+      end
+      return ok
+    elsif sp == 63
+      ok = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.door_open_wait_close, fx.fixed_from_i32(2))
+      if ok self.emit_sound("DSSWTCHN", @player.x, @player.y, true) end
+      return ok
+    elsif sp == 103
+      ok = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.door_open_stay, fx.fixed_from_i32(2))
+      if ok
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        self.clear_linedef_special(ld_idx)
+      end
+      return ok
+    elsif sp == 114
+      ok = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.door_open_wait_close, fx.fixed_from_i32(8))
+      if ok self.emit_sound("DSSWTCHN", @player.x, @player.y, true) end
+      return ok
+    elsif sp == 115
+      ok = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.door_open_stay, fx.fixed_from_i32(8))
+      if ok
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        self.clear_linedef_special(ld_idx)
+      end
+      return ok
+    elsif sp == 62 or sp == 21
+      ok = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.lift_lower_wait_raise, fx.fixed_from_i32(4))
+      if ok
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        if sp == 21 self.clear_linedef_special(ld_idx) end
+      end
+      return ok
+    elsif sp == 20 or sp == 101
+      ok = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.floor_raise_to_next, fx.fixed_from_i32(2))
+      if ok
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        self.clear_linedef_special(ld_idx)
+      end
+      return ok
+    elsif sp == 23
+      ok = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.floor_lower_to_lowest, fx.fixed_from_i32(2))
+      if ok
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        self.clear_linedef_special(ld_idx)
+      end
+      return ok
+    elsif sp == 49
+      ok = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.crusher, fx.fixed_from_i32(2))
+      if ok
+        self.emit_sound("DSSWTCHN", @player.x, @player.y, true)
+        self.clear_linedef_special(ld_idx)
+      end
+      return ok
+    end
+    false
+  end
+
+  def activate_walkover_linedef(ld_idx: I32) -> Void
+    if ld_idx < 0 or ld_idx.to_usize >= @map.linedefs.len
+      return
+    end
+    ld = @map.linedefs[ld_idx.to_usize]
+    sp = ld.special
+    if sp == 2
+      if self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.door_open_stay, fx.fixed_from_i32(2))
+        self.clear_linedef_special(ld_idx)
+      end
+    elsif sp == 3
+      if self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.door_close, fx.fixed_from_i32(2))
+        self.clear_linedef_special(ld_idx)
+      end
+    elsif sp == 4
+      if self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.door_open_wait_close, fx.fixed_from_i32(2))
+        self.clear_linedef_special(ld_idx)
+      end
+    elsif sp == 10
+      if self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.lift_lower_wait_raise, fx.fixed_from_i32(4))
+        self.clear_linedef_special(ld_idx)
+      end
+    elsif sp == 88
+      _ = self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.lift_lower_wait_raise, fx.fixed_from_i32(4))
+    elsif sp == 39
+      if self.trigger_teleport(ld.tag)
+        self.clear_linedef_special(ld_idx)
+      end
+    elsif sp == 97
+      _ = self.trigger_teleport(ld.tag)
+    elsif sp == 19 or sp == 38
+      if self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.floor_lower_to_lowest, fx.fixed_from_i32(2))
+        self.clear_linedef_special(ld_idx)
+      end
+    elsif sp == 5 or sp == 30
+      if self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.floor_raise_to_next, fx.fixed_from_i32(2))
+        self.clear_linedef_special(ld_idx)
+      end
+    elsif sp == 6 or sp == 25
+      if self.trigger_tagged_sectors(ld.tag, SectorThinkerKind.crusher, fx.fixed_from_i32(2))
+        self.clear_linedef_special(ld_idx)
+      end
+    elsif sp == 52
+      if self.has_live_boss()
+        self.set_message("DEFEAT THE BOSS TO UNLOCK EXIT!")
+        self.wake_live_bosses()
+        return
+      end
+      p = @player
+      p.exited_level = true
+      @player = p
+    elsif sp == 124
+      if self.has_live_boss()
+        self.set_message("DEFEAT THE BOSS TO UNLOCK EXIT!")
+        self.wake_live_bosses()
+        return
+      end
+      p = @player
+      p.exited_level = true
+      p.secret_exit = true
+      @player = p
+    end
+  end
+
+  def blocks_solid_actor(x: fx.Fixed, y: fx.Fixed, z: fx.Fixed, radius: fx.Fixed, height: fx.Fixed, ignore_id: I32) -> Bool
+    xf = fx.fixed_to_f64(x)
+    yf = fx.fixed_to_f64(y)
+    rf = fx.fixed_to_f64(radius)
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.solid and a.id != ignore_id and a.state != ActorState.dead and a.state != ActorState.gibbed and a.state != ActorState.removed
+        if z < a.z + a.height and z + height > a.z
+          dx = xf - fx.fixed_to_f64(a.x)
+          dy = yf - fx.fixed_to_f64(a.y)
+          rsum = rf + fx.fixed_to_f64(a.radius)
+          if dx * dx + dy * dy < rsum * rsum
+            return true
+          end
+        end
+      end
+      i += 1
+    end
+    false
+  end
+
+  def alert_monsters_near(x: fx.Fixed, y: fx.Fixed, z: fx.Fixed) -> Void
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if is_monster_kind(a.kind) and a.state == ActorState.idle
+        d = fx.approx_dist(a.x - x, a.y - y)
+        if d < fx.fixed_from_i32(1024)
+          if phys.check_line_of_sight(@map, x, y, z + phys.eye_height, a.x, a.y, a.z + fx.fixed_from_i32(36))
+            a.state = ActorState.chase
+            a.target_id = 0
+            a.state_tics = 8
+            @actors[i] = a
+          end
+        end
+      end
+      i += 1
+    end
+  end
+
+  def damage_player(amount: I32) -> Void
+    if amount <= 0 or @player.dead or @player.invuln_tics > 0
+      return
+    end
+    p = @player
+    dmg = amount
+    if p.armor > 0 and p.armor_type > 0
+      saved = dmg / 3
+      if p.armor_type >= 2
+        saved = dmg / 2
+      end
+      if saved > p.armor
+        saved = p.armor
+      end
+      p.armor -= saved
+      dmg -= saved
+      if p.armor <= 0
+        p.armor = 0
+        p.armor_type = 0
+      end
+    end
+    p.health -= dmg
+    p.damage_tint += dmg
+    if p.damage_tint > 100
+      p.damage_tint = 100
+    end
+    if p.health <= 0
+      p.health = 0
+      p.dead = true
+      @player = p
+      self.emit_sound("DSPLDETH", p.x, p.y, true)
+    else
+      @player = p
+      self.emit_sound("DSPLPAIN", p.x, p.y, true)
+    end
+  end
+
+  def apply_splash_damage(
+    cx: fx.Fixed,
+    cy: fx.Fixed,
+    cz: fx.Fixed,
+    radius: fx.Fixed,
+    max_dmg: I32,
+    attacker_id: I32,
+    ignore_actor_id: I32
+  ) -> Void
+    rf = fx.fixed_to_f64(radius)
+    if rf <= 0.0
+      return
+    end
+    cxf = fx.fixed_to_f64(cx)
+    cyf = fx.fixed_to_f64(cy)
+
+    # Check player splash damage
+    if !@player.dead
+      pdx = fx.fixed_to_f64(@player.x) - cxf
+      pdy = fx.fixed_to_f64(@player.y) - cyf
+      pdist = math.sqrt_f64(pdx * pdx + pdy * pdy)
+      if pdist < rf
+        if phys.check_line_of_sight(@map, cx, cy, cz, @player.x, @player.y, @player.z + fx.fixed_from_i32(28))
+          dmg = ((1.0 - pdist / rf) * max_dmg.to_f64).to_i32
+          if dmg > 0
+            self.damage_player(dmg)
+          end
+        end
+      end
+    end
+
+    # Check all shootable actors (including chain-reacting barrels)
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.shootable and a.id != ignore_actor_id and a.state != ActorState.dead and a.state != ActorState.gibbed and a.state != ActorState.removed
+        adx = fx.fixed_to_f64(a.x) - cxf
+        ady = fx.fixed_to_f64(a.y) - cyf
+        adist = math.sqrt_f64(adx * adx + ady * ady)
+        if adist < rf
+          if phys.check_line_of_sight(@map, cx, cy, cz, a.x, a.y, a.z + a.height / 2)
+            dmg = ((1.0 - adist / rf) * max_dmg.to_f64).to_i32
+            if dmg > 0
+              self.damage_actor(i, dmg, attacker_id)
+            end
+          end
+        end
+      end
+      i += 1
+    end
+  end
+
+  def damage_actor(idx: Usize, amount: I32, attacker_id: I32) -> Void
+    if idx >= @actors.len or amount <= 0
+      return
+    end
+    a = @actors[idx]
+    if !a.shootable or a.state == ActorState.dead or a.state == ActorState.gibbed or a.state == ActorState.removed
+      return
+    end
+    a.health -= amount
+    if a.health <= 0
+      if a.kind == ActorKind.barrel
+        a.state = ActorState.dead
+        a.solid = false
+        a.shootable = false
+        a.state_tics = 4
+        a.anim_frame = 0
+        a.fire_flash_tics = 0
+        @actors[idx] = a
+        self.emit_sound("DSBAREXP", a.x, a.y, false)
+        self.apply_splash_damage(a.x, a.y, a.z + fx.fixed_from_i32(20), fx.fixed_from_i32(128), 128, attacker_id, a.id)
+        return
+      end
+      if a.health < -a.max_health
+        a.state = ActorState.gibbed
+      else
+        a.state = ActorState.dead
+      end
+      a.solid = false
+      a.shootable = false
+      a.state_tics = 5
+      a.anim_frame = 0
+      a.fire_flash_tics = 0
+      @actors[idx] = a
+      if a.count_kill
+        p = @player
+        p.kills += 1
+        @player = p
+      end
+      if a.is_boss
+        bname = a.boss_name
+        if bname.len == 0
+          bname = "BOSS"
+        end
+        self.set_message("#{bname} DEFEATED! EXIT UNLOCKED!")
+      end
+      self.emit_sound("DSPODTH1", a.x, a.y, false)
+      return
+    end
+
+    # Alive: aggro / infight + pain check
+    if attacker_id >= 0 and attacker_id != a.id and is_monster_kind(a.kind)
+      a.target_id = attacker_id
+      if a.state == ActorState.idle
+        a.state = ActorState.chase
+      end
+    end
+    if a.pain_chance > 0 and self.rng_byte() < a.pain_chance
+      a.state = ActorState.pain
+      a.state_tics = 8
+      a.fire_flash_tics = 0
+      if a.anim_frame < 0 a.anim_frame = 0 end
+      @actors[idx] = a
+      self.emit_sound("DSPOPAIN", a.x, a.y, false)
+      return
+    end
+    @actors[idx] = a
+  end
+
+  def cast_hitscan_attack(
+    ox: fx.Fixed,
+    oy: fx.Fixed,
+    oz: fx.Fixed,
+    angle: fx.Bam,
+    pitch_slope: fx.Fixed,
+    max_dist: fx.Fixed,
+    shooter_id: I32
+  ) -> phys.HitscanResult
+    wall_hit = phys.cast_hitscan_walls(@map, ox, oy, oz, angle, pitch_slope, max_dist)
+    best_dist = fx.fixed_to_f64(wall_hit.dist)
+    best_actor_idx: I32 = -1
+
+    rad = phys.angle_to_radians(angle)
+    dir_x = math.cos_f64(rad)
+    dir_y = math.sin_f64(rad)
+    ox_f = fx.fixed_to_f64(ox)
+    oy_f = fx.fixed_to_f64(oy)
+    oz_f = fx.fixed_to_f64(oz)
+    slope_f = fx.fixed_to_f64(pitch_slope)
+
+    # Check player as target when shooter is a monster
+    if shooter_id > 0 and !@player.dead
+      dx = fx.fixed_to_f64(@player.x) - ox_f
+      dy = fx.fixed_to_f64(@player.y) - oy_f
+      along = dx * dir_x + dy * dir_y
+      if along > 0.0 and along < best_dist
+        perp = dx * dir_y - dy * dir_x
+        if perp < 0.0 perp = -perp end
+        if perp <= fx.fixed_to_f64(phys.player_radius) + 2.0
+          best_dist = along
+          best_actor_idx = -2 # Sentinel for player hit
+        end
+      end
+    end
+
+    # Check shootable actors
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.shootable and a.id != shooter_id and a.state != ActorState.dead and a.state != ActorState.gibbed and a.state != ActorState.removed
+        dx = fx.fixed_to_f64(a.x) - ox_f
+        dy = fx.fixed_to_f64(a.y) - oy_f
+        along = dx * dir_x + dy * dir_y
+        if along > 0.0 and along < best_dist
+          perp = dx * dir_y - dy * dir_x
+          if perp < 0.0 perp = -perp end
+          if perp <= fx.fixed_to_f64(a.radius) + 2.0
+            ray_z = oz_f + slope_f * along
+            az_lo = fx.fixed_to_f64(a.z)
+            az_hi = az_lo + fx.fixed_to_f64(a.height)
+            # Classic vertical autoaim when level, strict z check when freelooking
+            z_ok = false
+            if pitch_slope == 0
+              mid_z = (az_lo + az_hi) * 0.5
+              dz = mid_z - oz_f
+              if dz < 0.0 dz = -dz end
+              z_ok = dz <= along * 0.5 + fx.fixed_to_f64(a.height)
+            else
+              z_ok = ray_z >= az_lo - 12.0 and ray_z <= az_hi + 12.0
+            end
+            if z_ok
+              best_dist = along
+              best_actor_idx = i.to_i32
+            end
+          end
+        end
+      end
+      i += 1
+    end
+
+    if best_actor_idx == -2
+      return phys.HitscanResult {
+        hit: true,
+        hit_actor: 0,
+        hit_linedef: -1,
+        hit_x: fx.fixed_from_f64(ox_f + dir_x * best_dist),
+        hit_y: fx.fixed_from_f64(oy_f + dir_y * best_dist),
+        hit_z: fx.fixed_from_f64(oz_f + slope_f * best_dist),
+        dist: fx.fixed_from_f64(best_dist)
+      }
+    end
+    if best_actor_idx >= 0
+      hit_x = fx.fixed_from_f64(ox_f + dir_x * best_dist)
+      hit_y = fx.fixed_from_f64(oy_f + dir_y * best_dist)
+      hit_z = fx.fixed_from_f64(oz_f + slope_f * best_dist)
+      eff_pull = 6.0
+      if best_dist < 8.0 eff_pull = best_dist * 0.25 end
+      eff_d = best_dist - eff_pull
+      if eff_d < 1.0 eff_d = best_dist * 0.5 end
+      eff_x = fx.fixed_from_f64(ox_f + dir_x * eff_d)
+      eff_y = fx.fixed_from_f64(oy_f + dir_y * eff_d)
+      hit_a = @actors[best_actor_idx.to_usize]
+      eff_z = hit_z
+      z_lo = hit_a.z + fx.fixed_from_i32(12)
+      z_hi = hit_a.z + hit_a.height - fx.fixed_from_i32(8)
+      if z_hi > z_lo
+        if eff_z < z_lo eff_z = z_lo end
+        if eff_z > z_hi eff_z = z_hi end
+      else
+        eff_z = hit_a.z + hit_a.height / 2
+      end
+      if is_monster_kind(hit_a.kind)
+        self.spawn_blood_splat(eff_x, eff_y, eff_z)
+      else
+        self.spawn_bullet_puff(eff_x, eff_y, eff_z)
+      end
+      return phys.HitscanResult {
+        hit: true,
+        hit_actor: best_actor_idx + 1, # 1-based index into @actors (+1 to distinguish from player=0)
+        hit_linedef: -1,
+        hit_x: hit_x,
+        hit_y: hit_y,
+        hit_z: hit_z,
+        dist: fx.fixed_from_f64(best_dist)
+      }
+    end
+    if wall_hit.hit
+      wall_d = fx.fixed_to_f64(wall_hit.dist)
+      pull_d = wall_d - 4.0
+      if pull_d < 1.0
+        pull_d = wall_d * 0.5
+      end
+      puff_x = fx.fixed_from_f64(ox_f + dir_x * pull_d)
+      puff_y = fx.fixed_from_f64(oy_f + dir_y * pull_d)
+      puff_z = fx.fixed_from_f64(oz_f + slope_f * pull_d)
+      self.spawn_bullet_puff(puff_x, puff_y, puff_z)
+    end
+    wall_hit
+  end
+
+  def spawn_effect(eff: EffectSprite) -> Void
+    i: Usize = 0
+    while i < @effects.len
+      if !@effects[i].active
+        @effects[i] = eff
+        return
+      end
+      i += 1
+    end
+    if @effects.len < 64
+      @effects.push(eff)
+      return
+    end
+    # Recycle the oldest active slot when all 64 slots are busy
+    oldest: Usize = 0
+    best_rem: I32 = 1000000
+    j: Usize = 0
+    while j < @effects.len
+      cur = @effects[j]
+      rem = (cur.max_frame - cur.frame) * 4 + cur.tics
+      if rem < best_rem
+        best_rem = rem
+        oldest = j
+      end
+      j += 1
+    end
+    @effects[oldest] = eff
+  end
+
+  def spawn_bullet_puff(x: fx.Fixed, y: fx.Fixed, z: fx.Fixed) -> Void
+    self.spawn_effect(EffectSprite {
+      active: true,
+      is_blood: false,
+      x: x,
+      y: y,
+      z: z,
+      vz: fx.fixed_from_i32(1),
+      frame: 0,
+      max_frame: 3,
+      tics: 4
+    })
+  end
+
+  def spawn_blood_splat(x: fx.Fixed, y: fx.Fixed, z: fx.Fixed) -> Void
+    self.spawn_effect(EffectSprite {
+      active: true,
+      is_blood: true,
+      x: x,
+      y: y,
+      z: z,
+      vz: -fx.fixed_from_i32(1),
+      frame: 0,
+      max_frame: 2,
+      tics: 4
+    })
+  end
+
+  def step_effects() -> Void
+    i: Usize = 0
+    while i < @effects.len
+      eff = @effects[i]
+      if eff.active
+        eff.z += eff.vz
+        eff.tics -= 1
+        if eff.tics <= 0
+          eff.frame += 1
+          if eff.frame > eff.max_frame
+            eff.active = false
+          else
+            eff.tics = 4
+          end
+        end
+        @effects[i] = eff
+      end
+      i += 1
+    end
+  end
+
+  def spawn_projectile(
+    owner_id: I32,
+    is_rocket: Bool,
+    is_plasma: Bool,
+    x: fx.Fixed,
+    y: fx.Fixed,
+    z: fx.Fixed,
+    angle: fx.Bam,
+    pitch_slope: fx.Fixed,
+    speed: F64,
+    damage: I32,
+    splash_radius: fx.Fixed,
+    sprite_prefix: String
+  ) -> Void
+    rad = phys.angle_to_radians(angle)
+    vx = fx.fixed_from_f64(math.cos_f64(rad) * speed)
+    vy = fx.fixed_from_f64(math.sin_f64(rad) * speed)
+    vz = fx.fixed_from_f64(fx.fixed_to_f64(pitch_slope) * speed)
+    @projectiles.push(Projectile {
+      active: true,
+      owner_id: owner_id,
+      is_rocket: is_rocket,
+      is_plasma: is_plasma,
+      x: x,
+      y: y,
+      z: z,
+      vx: vx,
+      vy: vy,
+      vz: vz,
+      damage: damage,
+      splash_radius: splash_radius,
+      sprite_prefix: sprite_prefix,
+      ttl_tics: 210
+    })
+  end
+
+  def fire_player_weapon() -> Void
+    p = @player
+    w = p.active_weapon
+    pitch_slope = fx.fixed_from_f64(p.pitch_px.to_f64 / 200.0)
+    fire_z = p.z + fx.fixed_from_i32(32)
+
+    match w
+    when .fist
+      p.weapon_cooldown = 14
+      @player = p
+      hit = self.cast_hitscan_attack(p.x, p.y, fire_z, p.angle, pitch_slope, fx.fixed_from_i32(64), 0)
+      if hit.hit and hit.hit_actor > 0
+        dmg = self.rng_range(1, 10) * 2
+        self.damage_actor((hit.hit_actor - 1).to_usize, dmg, 0)
+        self.emit_sound("DSPUNCH", p.x, p.y, true)
+        self.alert_monsters_near(p.x, p.y, p.z)
+      end
+    when .chainsaw
+      p.weapon_cooldown = 4
+      @player = p
+      hit = self.cast_hitscan_attack(p.x, p.y, fire_z, p.angle, pitch_slope, fx.fixed_from_i32(64), 0)
+      self.emit_sound("DSSAWFUL", p.x, p.y, true)
+      if hit.hit and hit.hit_actor > 0
+        dmg = self.rng_range(1, 10) * 2
+        self.damage_actor((hit.hit_actor - 1).to_usize, dmg, 0)
+        self.alert_monsters_near(p.x, p.y, p.z)
+      end
+    when .pistol
+      if p.ammo_bullets < 1
+        return
+      end
+      p.ammo_bullets -= 1
+      p.weapon_cooldown = 12
+      p.flash_tics = 4
+      @extra_light = 2
+      @player = p
+      self.emit_sound("DSPISTOL", p.x, p.y, true)
+      spread = (self.rng_byte() - 128) * 140000
+      ang = (p.angle.to_i64 + spread.to_i64).to_u32
+      hit = self.cast_hitscan_attack(p.x, p.y, fire_z, ang, pitch_slope, fx.fixed_from_i32(2048), 0)
+      if hit.hit and hit.hit_actor > 0
+        dmg = self.rng_range(1, 3) * 5
+        self.damage_actor((hit.hit_actor - 1).to_usize, dmg, 0)
+      end
+      self.alert_monsters_near(p.x, p.y, p.z)
+    when .shotgun
+      if p.ammo_shells < 1
+        return
+      end
+      p.ammo_shells -= 1
+      p.weapon_cooldown = 28
+      p.flash_tics = 5
+      @extra_light = 3
+      @player = p
+      self.emit_sound("DSSHOTGN", p.x, p.y, true)
+      pellet: I32 = 0
+      while pellet < 7
+        spread = (self.rng_byte() - 128) * 520000
+        ang = (p.angle.to_i64 + spread.to_i64).to_u32
+        hit = self.cast_hitscan_attack(p.x, p.y, fire_z, ang, pitch_slope, fx.fixed_from_i32(2048), 0)
+        if hit.hit and hit.hit_actor > 0
+          dmg = self.rng_range(1, 3) * 5
+          self.damage_actor((hit.hit_actor - 1).to_usize, dmg, 0)
+        end
+        pellet += 1
+      end
+      self.alert_monsters_near(p.x, p.y, p.z)
+    when .chaingun
+      if p.ammo_bullets < 1
+        return
+      end
+      p.ammo_bullets -= 1
+      p.weapon_cooldown = 4
+      p.flash_tics = 3
+      @extra_light = 2
+      @player = p
+      self.emit_sound("DSPISTOL", p.x, p.y, true)
+      spread = (self.rng_byte() - 128) * 260000
+      ang = (p.angle.to_i64 + spread.to_i64).to_u32
+      hit = self.cast_hitscan_attack(p.x, p.y, fire_z, ang, pitch_slope, fx.fixed_from_i32(2048), 0)
+      if hit.hit and hit.hit_actor > 0
+        dmg = self.rng_range(1, 3) * 5
+        self.damage_actor((hit.hit_actor - 1).to_usize, dmg, 0)
+      end
+      self.alert_monsters_near(p.x, p.y, p.z)
+    when .rocket
+      if p.ammo_rockets < 1
+        return
+      end
+      p.ammo_rockets -= 1
+      p.weapon_cooldown = 20
+      p.flash_tics = 5
+      @extra_light = 3
+      @player = p
+      self.emit_sound("DSRLAUNC", p.x, p.y, true)
+      dmg = self.rng_range(1, 8) * 20
+      self.spawn_projectile(0, true, false, p.x, p.y, fire_z, p.angle, pitch_slope, 20.0, dmg, fx.fixed_from_i32(128), "MISL")
+      self.alert_monsters_near(p.x, p.y, p.z)
+    when .plasma
+      if p.ammo_cells < 1
+        return
+      end
+      p.ammo_cells -= 1
+      p.weapon_cooldown = 3
+      p.flash_tics = 2
+      @extra_light = 2
+      @player = p
+      self.emit_sound("DSPLASMA", p.x, p.y, true)
+      dmg = self.rng_range(1, 8) * 5
+      self.spawn_projectile(0, false, true, p.x, p.y, fire_z, p.angle, pitch_slope, 25.0, dmg, 0, "PLSS")
+      self.alert_monsters_near(p.x, p.y, p.z)
+    when .bfg
+      if p.ammo_cells < 40
+        return
+      end
+      p.ammo_cells -= 40
+      p.weapon_cooldown = 35
+      p.flash_tics = 6
+      @extra_light = 4
+      @player = p
+      self.emit_sound("DSBFG", p.x, p.y, true)
+      dmg = self.rng_range(1, 8) * 100
+      self.spawn_projectile(0, false, true, p.x, p.y, fire_z, p.angle, pitch_slope, 25.0, dmg, fx.fixed_from_i32(256), "BFS1")
+      self.alert_monsters_near(p.x, p.y, p.z)
+    end
+  end
+
+  def collect_pickups() -> Void
+    if @player.dead
+      return
+    end
+    px_f = fx.fixed_to_f64(@player.x)
+    py_f = fx.fixed_to_f64(@player.y)
+    pr_f = fx.fixed_to_f64(phys.player_radius)
+
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.is_pickup and a.state != ActorState.removed
+        dx = px_f - fx.fixed_to_f64(a.x)
+        dy = py_f - fx.fixed_to_f64(a.y)
+        rsum = pr_f + fx.fixed_to_f64(a.radius) + 4.0
+        if dx * dx + dy * dy <= rsum * rsum
+          picked = false
+          msg = ""
+          p = @player
+          match a.kind
+          when .pickup_medikit
+            if p.health < 100
+              p.health += 25
+              if p.health > 100 p.health = 100 end
+              picked = true; msg = "Picked up a first-aid kit."
+            end
+          when .pickup_stimpack
+            if p.health < 100
+              p.health += 10
+              if p.health > 100 p.health = 100 end
+              picked = true; msg = "Picked up a medical kit."
+            end
+          when .pickup_health_bonus
+            p.health += 1
+            if p.health > 200 p.health = 200 end
+            picked = true; msg = "Picked up a health vial."
+          when .pickup_armor_green
+            if p.armor < 100
+              p.armor = 100
+              p.armor_type = 1
+              picked = true; msg = "Picked up light armor."
+            end
+          when .pickup_armor_blue
+            if p.armor < 200
+              p.armor = 200
+              p.armor_type = 2
+              picked = true; msg = "Picked up heavy armor!"
+            end
+          when .pickup_clip
+            if p.ammo_bullets < max_ammo_bullets
+              p.ammo_bullets += 10
+              if p.ammo_bullets > max_ammo_bullets p.ammo_bullets = max_ammo_bullets end
+              picked = true; msg = "Picked up an ammo clip."
+            end
+          when .pickup_ammo_box
+            if p.ammo_bullets < max_ammo_bullets
+              p.ammo_bullets += 50
+              if p.ammo_bullets > max_ammo_bullets p.ammo_bullets = max_ammo_bullets end
+              picked = true; msg = "Picked up an ammo crate."
+            end
+          when .pickup_shells
+            if p.ammo_shells < max_ammo_shells
+              p.ammo_shells += 4
+              if p.ammo_shells > max_ammo_shells p.ammo_shells = max_ammo_shells end
+              picked = true; msg = "Picked up 4 shells."
+            end
+          when .pickup_shell_box
+            if p.ammo_shells < max_ammo_shells
+              p.ammo_shells += 20
+              if p.ammo_shells > max_ammo_shells p.ammo_shells = max_ammo_shells end
+              picked = true; msg = "Picked up a box of shells."
+            end
+          when .pickup_rocket
+            if p.ammo_rockets < max_ammo_rockets
+              p.ammo_rockets += 1
+              if p.ammo_rockets > max_ammo_rockets p.ammo_rockets = max_ammo_rockets end
+              picked = true; msg = "Picked up a rocket."
+            end
+          when .pickup_cells
+            if p.ammo_cells < max_ammo_cells
+              p.ammo_cells += 20
+              if p.ammo_cells > max_ammo_cells p.ammo_cells = max_ammo_cells end
+              picked = true; msg = "Picked up an energy cell."
+            end
+          when .pickup_shotgun
+            if !p.owned_weapons[3] or p.ammo_shells < max_ammo_shells
+              p.owned_weapons[3] = true
+              p.active_weapon = WeaponKind.shotgun
+              p.ammo_shells += 8
+              if p.ammo_shells > max_ammo_shells p.ammo_shells = max_ammo_shells end
+              picked = true; msg = "Picked up a shotgun!"
+            end
+          when .pickup_chaingun
+            if !p.owned_weapons[4] or p.ammo_bullets < max_ammo_bullets
+              p.owned_weapons[4] = true
+              p.active_weapon = WeaponKind.chaingun
+              p.ammo_bullets += 20
+              if p.ammo_bullets > max_ammo_bullets p.ammo_bullets = max_ammo_bullets end
+              picked = true; msg = "Picked up a chaingun!"
+            end
+          when .pickup_rl
+            if !p.owned_weapons[5] or p.ammo_rockets < max_ammo_rockets
+              p.owned_weapons[5] = true
+              p.active_weapon = WeaponKind.rocket
+              p.ammo_rockets += 2
+              if p.ammo_rockets > max_ammo_rockets p.ammo_rockets = max_ammo_rockets end
+              picked = true; msg = "Picked up a rocket launcher!"
+            end
+          when .pickup_plasma
+            if !p.owned_weapons[6] or p.ammo_cells < max_ammo_cells
+              p.owned_weapons[6] = true
+              p.active_weapon = WeaponKind.plasma
+              p.ammo_cells += 40
+              if p.ammo_cells > max_ammo_cells p.ammo_cells = max_ammo_cells end
+              picked = true; msg = "Picked up a plasma rifle!"
+            end
+          when .pickup_bfg
+            if !p.owned_weapons[7] or p.ammo_cells < max_ammo_cells
+              p.owned_weapons[7] = true
+              p.active_weapon = WeaponKind.bfg
+              p.ammo_cells += 40
+              if p.ammo_cells > max_ammo_cells p.ammo_cells = max_ammo_cells end
+              picked = true; msg = "Picked up heavy plasma cannon!"
+            end
+          when .pickup_chainsaw
+            if !p.owned_weapons[8]
+              p.owned_weapons[8] = true
+              p.active_weapon = WeaponKind.chainsaw
+              picked = true; msg = "Picked up a chainsaw!"
+            end
+          when .pickup_key_blue
+            if !p.has_blue_key
+              p.has_blue_key = true
+              picked = true; msg = "Picked up blue keycard."
+            end
+          when .pickup_key_yellow
+            if !p.has_yellow_key
+              p.has_yellow_key = true
+              picked = true; msg = "Picked up yellow keycard."
+            end
+          when .pickup_key_red
+            if !p.has_red_key
+              p.has_red_key = true
+              picked = true; msg = "Picked up red keycard."
+            end
+          else
+          end
+
+          if picked
+            a.state = ActorState.removed
+            @actors[i] = a
+            p.pickup_tint += 6
+            if p.pickup_tint > 24 p.pickup_tint = 24 end
+            if a.count_item p.items += 1 end
+            p.status_message = msg
+            p.message_tics = 105
+            @player = p
+            self.emit_sound("DSITEMUP", a.x, a.y, true)
+          end
+        end
+      end
+      i += 1
+    end
+  end
+
+  def step_thinkers() -> Void
+    i: Usize = 0
+    while i < @thinkers.len
+      tk = @thinkers[i]
+      if tk.active and tk.sector_idx >= 0 and tk.sector_idx.to_usize < @map.sectors.len
+        sidx = tk.sector_idx.to_usize
+        sec = @map.sectors[sidx]
+
+        match tk.kind
+        when .door_open_wait_close
+          if tk.phase == 0
+            sec.ceil_h += tk.speed
+            if sec.ceil_h >= tk.target_h
+              sec.ceil_h = tk.target_h
+              tk.phase = 1
+              tk.timer = tk.wait_tics
+            end
+            @map.sectors[sidx] = sec
+          elsif tk.phase == 1
+            tk.timer -= 1
+            if tk.timer <= 0
+              tk.phase = 2
+              self.emit_sound("DSDORCLS", self.sector_center_x(tk.sector_idx), self.sector_center_y(tk.sector_idx), false)
+            end
+          elsif tk.phase == 2
+            # Reverse back open if player overlaps door sector or doorway
+            if self.sector_overlaps_player(tk.sector_idx) and sec.ceil_h - tk.speed < @player.z + phys.player_height
+              tk.phase = 0
+              self.emit_sound("DSDOROPN", self.sector_center_x(tk.sector_idx), self.sector_center_y(tk.sector_idx), false)
+            else
+              sec.ceil_h -= tk.speed
+              if sec.ceil_h <= tk.start_h
+                sec.ceil_h = tk.start_h
+                tk.active = false
+              end
+              @map.sectors[sidx] = sec
+            end
+          end
+        when .door_open_stay
+          sec.ceil_h += tk.speed
+          if sec.ceil_h >= tk.target_h
+            sec.ceil_h = tk.target_h
+            tk.active = false
+          end
+          @map.sectors[sidx] = sec
+        when .door_close
+          if !(self.sector_overlaps_player(tk.sector_idx) and sec.ceil_h - tk.speed < @player.z + phys.player_height)
+            sec.ceil_h -= tk.speed
+            if sec.ceil_h <= tk.target_h
+              sec.ceil_h = tk.target_h
+              tk.active = false
+            end
+            @map.sectors[sidx] = sec
+          end
+        when .lift_lower_wait_raise
+          if tk.phase == 0
+            sec.floor_h -= tk.speed
+            if sec.floor_h <= tk.target_h
+              sec.floor_h = tk.target_h
+              tk.phase = 1
+              tk.timer = tk.wait_tics
+              self.emit_sound("DSPSTOP", self.sector_center_x(tk.sector_idx), self.sector_center_y(tk.sector_idx), false)
+            end
+            @map.sectors[sidx] = sec
+          elsif tk.phase == 1
+            tk.timer -= 1
+            if tk.timer <= 0
+              tk.phase = 2
+              self.emit_sound("DSPSTART", self.sector_center_x(tk.sector_idx), self.sector_center_y(tk.sector_idx), false)
+            end
+          elsif tk.phase == 2
+            sec.floor_h += tk.speed
+            if sec.floor_h >= tk.start_h
+              sec.floor_h = tk.start_h
+              tk.active = false
+              self.emit_sound("DSPSTOP", self.sector_center_x(tk.sector_idx), self.sector_center_y(tk.sector_idx), false)
+            end
+            @map.sectors[sidx] = sec
+          end
+        when .crusher
+          if tk.phase == 0
+            sec.ceil_h -= tk.speed
+            if sec.ceil_h <= tk.target_h
+              sec.ceil_h = tk.target_h
+              tk.phase = 1
+            end
+            @map.sectors[sidx] = sec
+            if @map.sector_at(@player.x, @player.y) == tk.sector_idx and sec.ceil_h < @player.z + phys.player_height
+              self.damage_player(10)
+            end
+          else
+            sec.ceil_h += tk.speed
+            if sec.ceil_h >= tk.start_h
+              sec.ceil_h = tk.start_h
+              tk.phase = 0
+            end
+            @map.sectors[sidx] = sec
+          end
+        when .floor_lower_to_lowest
+          sec.floor_h -= tk.speed
+          if sec.floor_h <= tk.target_h
+            sec.floor_h = tk.target_h
+            tk.active = false
+          end
+          @map.sectors[sidx] = sec
+        when .floor_raise_to_next
+          sec.floor_h += tk.speed
+          if sec.floor_h >= tk.target_h
+            sec.floor_h = tk.target_h
+            tk.active = false
+          end
+          @map.sectors[sidx] = sec
+        when .light_flicker
+          tk.timer -= 1
+          if tk.timer <= 0
+            tk.timer = 4 + (self.rng_byte() % 8)
+            base_l = @sector_base_lights[sidx]
+            if (self.rng_byte() & 3) == 0
+              sec.light_level = base_l - 48
+              if sec.light_level < 32 sec.light_level = 32 end
+            else
+              sec.light_level = base_l
+            end
+            @map.sectors[sidx] = sec
+          end
+        when .light_strobe
+          tk.timer -= 1
+          if tk.timer <= 0
+            base_l = @sector_base_lights[sidx]
+            if tk.phase == 0
+              tk.phase = 1
+              tk.timer = 5
+              sec.light_level = base_l
+            else
+              tk.phase = 0
+              tk.timer = tk.wait_tics
+              sec.light_level = base_l - 64
+              if sec.light_level < 32 sec.light_level = 32 end
+            end
+            @map.sectors[sidx] = sec
+          end
+        end
+
+        @thinkers[i] = tk
+      end
+      i += 1
+    end
+  end
+
+  def step_projectiles() -> Void
+    i: Usize = 0
+    while i < @projectiles.len
+      pr = @projectiles[i]
+      if pr.active
+        pr.ttl_tics -= 1
+        if pr.ttl_tics <= 0
+          pr.active = false
+          @projectiles[i] = pr
+          i += 1
+          next
+        end
+
+        nx = pr.x + pr.vx
+        ny = pr.y + pr.vy
+        nz = pr.z + pr.vz
+
+        exploded = false
+        # Check wall / floor / ceiling collision
+        mv = phys.try_move_circle(@map, pr.x, pr.y, pr.z, fx.fixed_from_i32(6), fx.fixed_from_i32(8), nx, ny, false)
+        if !mv.ok or nz < mv.floor_z or nz > mv.ceil_z
+          exploded = true
+        end
+
+        # Check player hit (if not fired by player)
+        if !exploded and pr.owner_id > 0 and !@player.dead
+          dx = fx.fixed_to_f64(nx - @player.x)
+          dy = fx.fixed_to_f64(ny - @player.y)
+          rsum = 6.0 + fx.fixed_to_f64(phys.player_radius)
+          if dx * dx + dy * dy <= rsum * rsum and nz >= @player.z and nz <= @player.z + phys.player_height
+            self.damage_player(pr.damage)
+            exploded = true
+          end
+        end
+
+        # Check actor hit
+        if !exploded
+          ai: Usize = 0
+          while ai < @actors.len
+            a = @actors[ai]
+            if a.shootable and a.id != pr.owner_id and a.state != ActorState.dead and a.state != ActorState.gibbed and a.state != ActorState.removed
+              dx = fx.fixed_to_f64(nx - a.x)
+              dy = fx.fixed_to_f64(ny - a.y)
+              rsum = 6.0 + fx.fixed_to_f64(a.radius)
+              if dx * dx + dy * dy <= rsum * rsum and nz >= a.z and nz <= a.z + a.height
+                self.damage_actor(ai, pr.damage, pr.owner_id)
+                exploded = true
+                break
+              end
+            end
+            ai += 1
+          end
+        end
+
+        if exploded
+          pr.active = false
+          @projectiles[i] = pr
+          if pr.is_rocket
+            self.emit_sound("DSBAREXP", nx, ny, false)
+          else
+            self.emit_sound("DSFIRXPL", nx, ny, false)
+          end
+          if pr.splash_radius > 0
+            self.apply_splash_damage(nx, ny, nz, pr.splash_radius, 128, pr.owner_id, -1)
+          end
+        else
+          pr.x = nx
+          pr.y = ny
+          pr.z = nz
+          @projectiles[i] = pr
+        end
+      end
+      i += 1
+    end
+  end
+
+  def find_actor_index_by_id(aid: I32) -> I32
+    i: Usize = 0
+    while i < @actors.len
+      if @actors[i].id == aid
+        return i.to_i32
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def step_monsters() -> Void
+    i: Usize = 0
+    while i < @actors.len
+      a = @actors[i]
+      if a.state == ActorState.removed
+        i += 1
+        next
+      end
+      if a.state == ActorState.dead or a.state == ActorState.gibbed
+        if is_monster_kind(a.kind) or a.kind == ActorKind.barrel
+          # Keep resting corpses synced with sector floor height
+          sec_d = @map.sector_at(a.x, a.y)
+          if sec_d >= 0 and sec_d.to_usize < @map.sectors.len
+            a.z = @map.sectors[sec_d.to_usize].floor_h
+          end
+          mf = death_max_frame(a.kind, a.state == ActorState.gibbed)
+          if a.state_tics > 0
+            a.state_tics -= 1
+            if a.state_tics <= 0
+              if a.anim_frame < mf
+                a.anim_frame += 1
+                a.state_tics = 5
+              elsif a.kind == ActorKind.barrel or a.kind == ActorKind.lost_soul
+                a.state = ActorState.removed
+              end
+            end
+          end
+          @actors[i] = a
+        end
+        i += 1
+        next
+      end
+      if !is_monster_kind(a.kind)
+        i += 1
+        next
+      end
+
+      # Sync floor height for monsters standing on moving lifts
+      sec_m = @map.sector_at(a.x, a.y)
+      if sec_m >= 0 and sec_m.to_usize < @map.sectors.len
+        a.z = @map.sectors[sec_m.to_usize].floor_h
+      end
+
+      if a.fire_flash_tics > 0
+        a.fire_flash_tics -= 1
+      end
+      a.state_tics -= 1
+
+      match a.state
+      when .idle
+        if a.state_tics <= 0
+          a.state_tics = 10
+          if !@player.dead
+            d = fx.approx_dist(@player.x - a.x, @player.y - a.y)
+            if d < fx.fixed_from_i32(1024)
+              if phys.check_line_of_sight(@map, a.x, a.y, a.z + fx.fixed_from_i32(36), @player.x, @player.y, @player.z + phys.eye_height)
+                a.state = ActorState.chase
+                a.target_id = 0
+                a.state_tics = 8
+                @actors[i] = a
+                self.emit_sound("DSPOSIT1", a.x, a.y, false)
+                i += 1
+                next
+              end
+            end
+          end
+        end
+      when .pain
+        if a.state_tics <= 0
+          a.state = ActorState.chase
+          a.state_tics = 6
+        end
+      when .chase
+        # Resolve target coordinates (player=0 or another living monster for infighting)
+        tx = @player.x
+        ty = @player.y
+        tz = @player.z
+        target_valid = !@player.dead
+        if a.target_id > 0
+          tidx = self.find_actor_index_by_id(a.target_id)
+          if tidx >= 0
+            ta = @actors[tidx.to_usize]
+            if ta.state != ActorState.dead and ta.state != ActorState.gibbed and ta.state != ActorState.removed
+              tx = ta.x
+              ty = ta.y
+              tz = ta.z
+              target_valid = true
+            else
+              a.target_id = 0
+              target_valid = !@player.dead
+            end
+          else
+            a.target_id = 0
+          end
+        end
+
+        if !target_valid
+          a.state = ActorState.idle
+          a.state_tics = 10
+          @actors[i] = a
+          i += 1
+          next
+        end
+
+        a.angle = fx.point_to_angle(tx - a.x, ty - a.y)
+        dist = fx.approx_dist(tx - a.x, ty - a.y)
+        has_los = phys.check_line_of_sight(@map, a.x, a.y, a.z + fx.fixed_from_i32(36), tx, ty, tz + fx.fixed_from_i32(36))
+
+        # Check attack transition
+        melee_range = fx.fixed_from_i32(64)
+        can_ranged = a.kind != ActorKind.demon
+        if has_los and a.state_tics <= 0
+          if dist <= melee_range
+            a.state = ActorState.attack
+            a.state_tics = 12
+            a.anim_frame = 0
+            a.fire_flash_tics = 0
+            @actors[i] = a
+            i += 1
+            next
+          elsif can_ranged and ((a.is_boss and dist < fx.fixed_from_i32(1024) and self.rng_byte() < 72) or (dist < fx.fixed_from_i32(768) and self.rng_byte() < 48))
+            a.state = ActorState.attack
+            a.state_tics = 14
+            a.anim_frame = 0
+            a.fire_flash_tics = 0
+            @actors[i] = a
+            i += 1
+            next
+          end
+        end
+
+        # Move toward target every 4 tics
+        if a.state_tics <= 0
+          a.state_tics = 4
+          a.anim_frame += 1
+          spd = 8.0
+          if a.kind == ActorKind.demon spd = 12.0 end
+          rad = phys.angle_to_radians(a.angle)
+          mx = fx.fixed_from_f64(math.cos_f64(rad) * spd)
+          my = fx.fixed_from_f64(math.sin_f64(rad) * spd)
+          mv = phys.try_move_circle(@map, a.x, a.y, a.z, a.radius, a.height, a.x + mx, a.y + my, true)
+          if mv.ok and !self.blocks_solid_actor(mv.new_x, mv.new_y, mv.floor_z, a.radius, a.height, a.id)
+            a.x = mv.new_x
+            a.y = mv.new_y
+            a.z = mv.floor_z
+          else
+            # Simple perpendicular sidestep fallback
+            mv2 = phys.try_move_circle(@map, a.x, a.y, a.z, a.radius, a.height, a.x - my, a.y + mx, true)
+            if mv2.ok and !self.blocks_solid_actor(mv2.new_x, mv2.new_y, mv2.floor_z, a.radius, a.height, a.id)
+              a.x = mv2.new_x
+              a.y = mv2.new_y
+              a.z = mv2.floor_z
+            end
+          end
+        end
+      when .attack
+        if a.state_tics <= 0
+          if a.anim_frame < 0
+            a.state = ActorState.chase
+            a.state_tics = 14
+            a.anim_frame = 0
+            @actors[i] = a
+            i += 1
+            next
+          end
+          tx = @player.x
+          ty = @player.y
+          tz = @player.z
+          if a.target_id > 0
+            tidx = self.find_actor_index_by_id(a.target_id)
+            if tidx >= 0
+              tx = @actors[tidx.to_usize].x
+              ty = @actors[tidx.to_usize].y
+              tz = @actors[tidx.to_usize].z
+            end
+          end
+          a.angle = fx.point_to_angle(tx - a.x, ty - a.y)
+          dist = fx.approx_dist(tx - a.x, ty - a.y)
+          fire_z = a.z + fx.fixed_from_i32(32)
+
+          if a.kind == ActorKind.demon
+            if dist <= fx.fixed_from_i32(72)
+              dmg = self.rng_range(1, 10) * 4
+              if a.target_id == 0
+                self.damage_player(dmg)
+              elsif a.target_id > 0
+                tidx = self.find_actor_index_by_id(a.target_id)
+                if tidx >= 0 self.damage_actor(tidx.to_usize, dmg, a.id) end
+              end
+            end
+          elsif a.kind == ActorKind.zombieman or a.kind == ActorKind.shotgunner
+            pellets: I32 = 1
+            if a.kind == ActorKind.shotgunner
+              pellets = 3
+              self.emit_sound("DSSHOTGN", a.x, a.y, false)
+            else
+              self.emit_sound("DSPISTOL", a.x, a.y, false)
+            end
+            pi: I32 = 0
+            while pi < pellets
+              spread = (self.rng_byte() - 128) * 650000
+              ang = (a.angle.to_i64 + spread.to_i64).to_u32
+              hit = self.cast_hitscan_attack(a.x, a.y, fire_z, ang, 0, fx.fixed_from_i32(1536), a.id)
+              if hit.hit
+                dmg = self.rng_range(1, 5) * 3
+                if hit.hit_actor == 0
+                  self.damage_player(dmg)
+                elsif hit.hit_actor > 0
+                  self.damage_actor((hit.hit_actor - 1).to_usize, dmg, a.id)
+                end
+              end
+              pi += 1
+            end
+          elsif a.is_boss
+            # Escalated boss attacks scaled by boss_tier
+            if dist <= fx.fixed_from_i32(72)
+              dmg = 20 + a.boss_tier * 6
+              if a.target_id == 0
+                self.damage_player(dmg)
+              elsif a.target_id > 0
+                tidx = self.find_actor_index_by_id(a.target_id)
+                if tidx >= 0 self.damage_actor(tidx.to_usize, dmg, a.id) end
+              end
+            else
+              dist_f = fx.fixed_to_f64(dist)
+              if dist_f < 1.0 dist_f = 1.0 end
+              pslope = fx.fixed_from_f64((fx.fixed_to_f64(tz + fx.fixed_from_i32(32) - fire_z)) / dist_f)
+              if a.boss_tier <= 1
+                self.spawn_projectile(a.id, false, true, a.x, a.y, fire_z, a.angle, pslope, 14.0, 16, 0, "BAL7")
+                self.emit_sound("DSFIRSHT", a.x, a.y, false)
+              elsif a.boss_tier == 2
+                self.spawn_projectile(a.id, true, false, a.x, a.y, fire_z, a.angle, pslope, 15.0, 24, fx.fixed_from_i32(96), "MISL")
+                self.emit_sound("DSRLAUNC", a.x, a.y, false)
+              else
+                spread_bam: I64 = 107374182 # ~9 degrees in 32-bit BAM
+                ang_l = (a.angle.to_i64 - spread_bam).to_u32
+                ang_r = (a.angle.to_i64 + spread_bam).to_u32
+                if a.boss_tier >= 4
+                  self.spawn_projectile(a.id, true, false, a.x, a.y, fire_z, a.angle, pslope, 15.0, 26, fx.fixed_from_i32(96), "MISL")
+                  self.spawn_projectile(a.id, false, true, a.x, a.y, fire_z, ang_l, pslope, 16.0, 18, 0, "BAL7")
+                  self.spawn_projectile(a.id, false, true, a.x, a.y, fire_z, ang_r, pslope, 16.0, 18, 0, "BAL7")
+                  self.emit_sound("DSRLAUNC", a.x, a.y, false)
+                else
+                  self.spawn_projectile(a.id, false, true, a.x, a.y, fire_z, a.angle, pslope, 16.0, 18, 0, "BAL7")
+                  self.spawn_projectile(a.id, false, true, a.x, a.y, fire_z, ang_l, pslope, 16.0, 18, 0, "BAL7")
+                  self.spawn_projectile(a.id, false, true, a.x, a.y, fire_z, ang_r, pslope, 16.0, 18, 0, "BAL7")
+                  self.emit_sound("DSFIRSHT", a.x, a.y, false)
+                end
+              end
+            end
+          else
+            # Fireball projectile (imp / cacodemon / baron / lost_soul)
+            if dist <= fx.fixed_from_i32(64)
+              dmg = self.rng_range(1, 8) * 3
+              if a.target_id == 0
+                self.damage_player(dmg)
+              elsif a.target_id > 0
+                tidx = self.find_actor_index_by_id(a.target_id)
+                if tidx >= 0 self.damage_actor(tidx.to_usize, dmg, a.id) end
+              end
+            else
+              dist_f = fx.fixed_to_f64(dist)
+              if dist_f < 1.0 dist_f = 1.0 end
+              pslope = fx.fixed_from_f64((fx.fixed_to_f64(tz + fx.fixed_from_i32(32) - fire_z)) / dist_f)
+              dmg = self.rng_range(1, 8) * 3
+              if a.kind == ActorKind.baron dmg = self.rng_range(1, 8) * 8 end
+              if a.kind == ActorKind.cacodemon dmg = self.rng_range(1, 8) * 5 end
+              self.spawn_projectile(a.id, false, false, a.x, a.y, fire_z, a.angle, pslope, 10.0, dmg, 0, "BAL1")
+              self.emit_sound("DSFIRSHT", a.x, a.y, false)
+            end
+          end
+
+          a.fire_flash_tics = 6
+          a.anim_frame = -1
+          a.state_tics = 12
+        end
+      else
+      end
+
+      @actors[i] = a
+      i += 1
+    end
+  end
+
+  def step_tic(cmd: InputCmd) -> Void
+    p = @player
+    p.level_tics += 1
+
+    # Decay screen tints, timers, and muzzle flash
+    if p.damage_tint > 0 p.damage_tint -= 1 end
+    if p.pickup_tint > 0 p.pickup_tint -= 1 end
+    if p.radsuit_tics > 0 p.radsuit_tics -= 1 end
+    if p.invuln_tics > 0 p.invuln_tics -= 1 end
+    if p.message_tics > 0
+      p.message_tics -= 1
+      if p.message_tics == 0
+        p.status_message = ""
+      end
+    end
+    if p.weapon_cooldown > 0 p.weapon_cooldown -= 1 end
+    if p.flash_tics > 0
+      p.flash_tics -= 1
+    else
+      @extra_light = 0
+    end
+
+    self.step_effects()
+
+    if !p.dead
+      # 1. Turning & vertical look
+      p.angle = (p.angle.to_i64 + cmd.turn_bam.to_i64).to_u32
+      p.pitch_px += cmd.pitch_delta
+      if p.pitch_px > 100 p.pitch_px = 100 end
+      if p.pitch_px < -100 p.pitch_px = -100 end
+
+      # 2. Movement acceleration & friction
+      fwd = cmd.forward.to_f64
+      str = cmd.strafe.to_f64
+      if fwd != fwd fwd = 0.0 end
+      if str != str str = 0.0 end
+      if fwd > 1.0 fwd = 1.0 end
+      if fwd < -1.0 fwd = -1.0 end
+      if str > 1.0 str = 1.0 end
+      if str < -1.0 str = -1.0 end
+
+      accel = 1.6
+      if cmd.run accel = 2.6 end
+      rad = phys.angle_to_radians(p.angle)
+      ca = math.cos_f64(rad)
+      sa = math.sin_f64(rad)
+      # Strafe right is (sin, -cos) in right-handed map XY coordinates
+      ax = (ca * fwd + sa * str) * accel
+      ay = (sa * fwd - ca * str) * accel
+
+      vx_f = fx.fixed_to_f64(p.vx) + ax
+      vy_f = fx.fixed_to_f64(p.vy) + ay
+      # Clamp top speed
+      spd = math.sqrt_f64(vx_f * vx_f + vy_f * vy_f)
+      max_spd = 16.0
+      if cmd.run max_spd = 26.0 end
+      if spd > max_spd
+        scale = max_spd / spd
+        vx_f = vx_f * scale
+        vy_f = vy_f * scale
+      end
+
+      dx = fx.fixed_from_f64(vx_f)
+      dy = fx.fixed_from_f64(vy_f)
+
+      crossed = Array[I32].new()
+      mv = phys.slide_move(@map, p.x, p.y, p.z, phys.player_radius, phys.player_height, dx, dy)
+      if mv.ok
+        # Check solid living actors unless already overlapping
+        blocked_dest = self.blocks_solid_actor(mv.new_x, mv.new_y, mv.floor_z, phys.player_radius, phys.player_height, 0)
+        already_stuck = self.blocks_solid_actor(p.x, p.y, p.z, phys.player_radius, phys.player_height, 0)
+        if !blocked_dest or already_stuck
+          p.x = mv.new_x
+          p.y = mv.new_y
+          crossed = mv.crossed_specials
+        else
+          vx_f = 0.0
+          vy_f = 0.0
+        end
+      else
+        vx_f = 0.0
+        vy_f = 0.0
+      end
+
+      # Apply standard ground friction (0.90625)
+      vx_f = vx_f * 0.90625
+      vy_f = vy_f * 0.90625
+      if vx_f > -0.05 and vx_f < 0.05 vx_f = 0.0 end
+      if vy_f > -0.05 and vy_f < 0.05 vy_f = 0.0 end
+      p.vx = fx.fixed_from_f64(vx_f)
+      p.vy = fx.fixed_from_f64(vy_f)
+
+      # Step-up / gravity / vertical clamping
+      sec_idx = @map.sector_at(p.x, p.y)
+      floor_z = mv.floor_z
+      ceil_z = mv.ceil_z
+      if sec_idx >= 0 and sec_idx.to_usize < @map.sectors.len
+        cur_sec = @map.sectors[sec_idx.to_usize]
+        if cur_sec.floor_h > floor_z floor_z = cur_sec.floor_h end
+        ceil_z = cur_sec.ceil_h
+      end
+
+      if p.z < floor_z
+        p.z = floor_z
+        p.vz = 0
+      elsif p.z > floor_z
+        p.vz -= fx.fixed_from_i32(1)
+        p.z += p.vz
+        if p.z <= floor_z
+          p.z = floor_z
+          p.vz = 0
+        end
+      end
+      if p.z + phys.player_height > ceil_z and ceil_z - phys.player_height >= floor_z
+        p.z = ceil_z - phys.player_height
+      end
+
+      # View bobbing and stair-step eye height smoothing
+      hspeed = math.sqrt_f64(vx_f * vx_f + vy_f * vy_f)
+      p.bob_phase += 0.32
+      target_amp = hspeed * 0.45
+      if target_amp > 6.0 target_amp = 6.0 end
+      p.bob_amp = p.bob_amp * 0.8 + target_amp * 0.2
+      bob_off = fx.fixed_from_f64(math.sin_f64(p.bob_phase) * p.bob_amp)
+      target_vz = p.z + phys.eye_height + bob_off
+      p.view_z = p.view_z + ((target_vz - p.view_z) >> 1)
+
+      # Weapon selection
+      if cmd.weapon_select >= 1 and cmd.weapon_select <= 8
+        slot = cmd.weapon_select
+        if slot == 1 and p.owned_weapons[8] and p.active_weapon == WeaponKind.fist
+          p.active_weapon = WeaponKind.chainsaw
+        elsif p.owned_weapons[slot.to_usize]
+          p.active_weapon = weapon_from_i32(slot)
+        end
+      end
+
+      @player = p
+
+      # Crossed walkover specials
+      ci: Usize = 0
+      while ci < crossed.len
+        self.activate_walkover_linedef(crossed[ci])
+        ci += 1
+      end
+
+      # Secret & damaging sector checks
+      p_sec = @map.sector_at(@player.x, @player.y)
+      if p_sec >= 0 and p_sec.to_usize < @map.sectors.len
+        s = @map.sectors[p_sec.to_usize]
+        if s.special == 9
+          s.special = 0
+          @map.sectors[p_sec.to_usize] = s
+          ps = @player
+          ps.secrets += 1
+          @player = ps
+          self.set_message("Secret area discovered!")
+        elsif @player.z <= s.floor_h and (@player.level_tics & 31) == 0
+          if s.special == 7
+            self.damage_player(5)
+          elsif s.special == 5
+            self.damage_player(10)
+          elsif s.special == 16 or s.special == 4
+            self.damage_player(20)
+          elsif s.special == 11
+            self.damage_player(20)
+            if @player.health <= 10
+              ps2 = @player
+              ps2.exited_level = true
+              @player = ps2
+            end
+          end
+        end
+      end
+
+      # Use key activation
+      if cmd.use_pressed
+        ul = phys.find_usable_linedef(@map, @player.x, @player.y, @player.angle, fx.fixed_from_i32(64))
+        if ul >= 0
+          _ = self.activate_use_linedef(ul)
+        end
+      end
+
+      # Weapon firing
+      if cmd.fire and @player.weapon_cooldown == 0
+        self.fire_player_weapon()
+      end
+
+      # Collect pickups
+      self.collect_pickups()
+    else
+      # Dead camera drops toward floor
+      target_vz = p.z + fx.fixed_from_i32(8)
+      if p.view_z > target_vz
+        p.view_z -= fx.fixed_from_i32(2)
+        if p.view_z < target_vz p.view_z = target_vz end
+      end
+      @player = p
+    end
+
+    # Step sector thinkers, projectiles, and monsters
+    self.step_thinkers()
+    self.step_projectiles()
+    self.step_monsters()
+
+    # Keep player synced with moving sector floor (e.g. riding a lift)
+    p_end = @player
+    end_sec = @map.sector_at(p_end.x, p_end.y)
+    if end_sec >= 0 and end_sec.to_usize < @map.sectors.len
+      es = @map.sectors[end_sec.to_usize]
+      if p_end.z < es.floor_h
+        p_end.z = es.floor_h
+        if p_end.dead
+          p_end.view_z = p_end.z + fx.fixed_from_i32(8)
+        else
+          p_end.view_z = p_end.z + phys.eye_height
+        end
+        @player = p_end
+      end
+    end
+  end
+
+  def current_palette_idx() -> I32
+    if @player.damage_tint > 0
+      idx = 1 + ((@player.damage_tint + 7) / 8)
+      if idx > 8 idx = 8 end
+      return idx
+    end
+    if @player.pickup_tint > 0
+      idx = 9 + ((@player.pickup_tint - 1) / 4)
+      if idx > 12 idx = 12 end
+      return idx
+    end
+    if @player.radsuit_tics > 0
+      if @player.radsuit_tics > 140 or ((@player.radsuit_tics >> 3) & 1) == 0
+        return 13
+      end
+    end
+    0
+  end
+
+  def current_weapon_sprite_name() -> String
+    firing = @player.flash_tics > 0
+    match @player.active_weapon
+    when .fist
+      if firing return "PUNGB0" end
+      "PUNGA0"
+    when .pistol
+      if firing return "PISGB0" end
+      "PISGA0"
+    when .shotgun
+      if firing return "SHTGB0" end
+      "SHTGA0"
+    when .chaingun
+      if firing return "CHGGB0" end
+      "CHGGA0"
+    when .rocket
+      if firing return "MISGB0" end
+      "MISGA0"
+    when .plasma
+      if firing return "PLSGB0" end
+      "PLSGA0"
+    when .bfg
+      if firing return "BFGGB0" end
+      "BFGGA0"
+    when .chainsaw
+      if firing return "SAWGB0" end
+      "SAWGA0"
+    end
+  end
+
+  def current_flash_sprite_name() -> String
+    if @player.flash_tics <= 0
+      return ""
+    end
+    match @player.active_weapon
+    when .pistol   "PISFA0"
+    when .shotgun  "SHTFA0"
+    when .chaingun "CHGFA0"
+    when .rocket   "MISFA0"
+    when .plasma   "PLSFA0"
+    when .bfg      "BFGFA0"
+    else           ""
+    end
+  end
+
+  def current_ammo() -> I32
+    match @player.active_weapon
+    when .fist     -1
+    when .chainsaw -1
+    when .pistol   @player.ammo_bullets
+    when .chaingun @player.ammo_bullets
+    when .shotgun  @player.ammo_shells
+    when .rocket   @player.ammo_rockets
+    when .plasma   @player.ammo_cells
+    when .bfg      @player.ammo_cells
+    end
+  end
+
+  def current_max_ammo() -> I32
+    match @player.active_weapon
+    when .fist     0
+    when .chainsaw 0
+    when .pistol   max_ammo_bullets
+    when .chaingun max_ammo_bullets
+    when .shotgun  max_ammo_shells
+    when .rocket   max_ammo_rockets
+    when .plasma   max_ammo_cells
+    when .bfg      max_ammo_cells
+    end
+  end
+
+  def drain_sound_events() -> Array[SoundEvent]
+    out = @sound_events
+    @sound_events = Array[SoundEvent].new()
+    out
+  end
+
+  def save_snapshot_bytes() -> Array[U8]
+    out = Array[U8].new()
+    # Magic "RDBT" + version
+    push_u8(out, 82); push_u8(out, 68); push_u8(out, 66); push_u8(out, 84)
+    push_u32(out, snapshot_version)
+    push_str(out, @map.name)
+    push_i32(out, @skill)
+    push_u32(out, @rng_state)
+    push_i32(out, @extra_light)
+    push_i32(out, @next_actor_id)
+
+    # PlayerState
+    p = @player
+    push_i32(out, p.x); push_i32(out, p.y); push_i32(out, p.z)
+    push_i32(out, p.vx); push_i32(out, p.vy); push_i32(out, p.vz)
+    push_u32(out, p.angle); push_i32(out, p.pitch_px); push_i32(out, p.view_z)
+    push_f64(out, p.bob_phase); push_f64(out, p.bob_amp)
+    push_i32(out, p.health); push_i32(out, p.armor); push_i32(out, p.armor_type)
+    push_bool(out, p.has_blue_key); push_bool(out, p.has_yellow_key); push_bool(out, p.has_red_key)
+    push_i32(out, p.ammo_bullets); push_i32(out, p.ammo_shells); push_i32(out, p.ammo_rockets); push_i32(out, p.ammo_cells)
+    wi: Usize = 0
+    while wi < 9
+      push_bool(out, p.owned_weapons[wi])
+      wi += 1
+    end
+    push_i32(out, weapon_to_i32(p.active_weapon))
+    push_i32(out, p.weapon_cooldown); push_i32(out, p.flash_tics)
+    push_i32(out, p.damage_tint); push_i32(out, p.pickup_tint)
+    push_i32(out, p.radsuit_tics); push_i32(out, p.invuln_tics)
+    push_str(out, p.status_message); push_i32(out, p.message_tics)
+    push_bool(out, p.dead); push_bool(out, p.exited_level); push_bool(out, p.secret_exit)
+    push_i32(out, p.kills); push_i32(out, p.total_kills)
+    push_i32(out, p.items); push_i32(out, p.total_items)
+    push_i32(out, p.secrets); push_i32(out, p.total_secrets)
+    push_i32(out, p.level_tics)
+
+    # Sectors
+    push_u32(out, @map.sectors.len.to_u32)
+    si: Usize = 0
+    while si < @map.sectors.len
+      s = @map.sectors[si]
+      push_i32(out, s.floor_h)
+      push_i32(out, s.ceil_h)
+      push_i32(out, s.light_level)
+      push_i32(out, s.special)
+      si += 1
+    end
+
+    # Linedef specials
+    push_u32(out, @map.linedefs.len.to_u32)
+    li: Usize = 0
+    while li < @map.linedefs.len
+      push_i32(out, @map.linedefs[li].special)
+      li += 1
+    end
+
+    # Thinkers
+    push_u32(out, @thinkers.len.to_u32)
+    ti: Usize = 0
+    while ti < @thinkers.len
+      tk = @thinkers[ti]
+      push_bool(out, tk.active)
+      push_i32(out, tk.sector_idx)
+      push_i32(out, thinker_kind_to_i32(tk.kind))
+      push_i32(out, tk.phase)
+      push_i32(out, tk.speed)
+      push_i32(out, tk.target_h)
+      push_i32(out, tk.start_h)
+      push_i32(out, tk.wait_tics)
+      push_i32(out, tk.timer)
+      ti += 1
+    end
+
+    # Actors
+    push_u32(out, @actors.len.to_u32)
+    ai: Usize = 0
+    while ai < @actors.len
+      a = @actors[ai]
+      push_i32(out, a.id)
+      push_i32(out, actor_kind_to_i32(a.kind))
+      push_i32(out, actor_state_to_i32(a.state))
+      push_i32(out, a.x); push_i32(out, a.y); push_i32(out, a.z)
+      push_i32(out, a.vx); push_i32(out, a.vy); push_i32(out, a.vz)
+      push_u32(out, a.angle)
+      push_i32(out, a.radius); push_i32(out, a.height)
+      push_i32(out, a.health); push_i32(out, a.max_health)
+      push_i32(out, a.state_tics); push_i32(out, a.anim_frame)
+      push_i32(out, a.target_id); push_i32(out, a.pain_chance)
+      push_str(out, a.sprite_prefix)
+      push_bool(out, a.shootable); push_bool(out, a.solid)
+      push_bool(out, a.count_kill); push_bool(out, a.count_item); push_bool(out, a.is_pickup)
+      push_bool(out, a.is_boss); push_i32(out, a.boss_tier); push_str(out, a.boss_name)
+      ai += 1
+    end
+
+    # Projectiles
+    push_u32(out, @projectiles.len.to_u32)
+    pi: Usize = 0
+    while pi < @projectiles.len
+      pr = @projectiles[pi]
+      push_bool(out, pr.active)
+      push_i32(out, pr.owner_id)
+      push_bool(out, pr.is_rocket)
+      push_bool(out, pr.is_plasma)
+      push_i32(out, pr.x); push_i32(out, pr.y); push_i32(out, pr.z)
+      push_i32(out, pr.vx); push_i32(out, pr.vy); push_i32(out, pr.vz)
+      push_i32(out, pr.damage); push_i32(out, pr.splash_radius)
+      push_str(out, pr.sprite_prefix)
+      push_i32(out, pr.ttl_tics)
+      pi += 1
+    end
+
+    out
+  end
+
+  def load_snapshot_bytes(bytes: Slice[U8]) -> res.Result[Bool, String]
+    rd = SnapReader.new(bytes)
+    m0 = rd.read_u8(); m1 = rd.read_u8(); m2 = rd.read_u8(); m3 = rd.read_u8()
+    if rd.failed or m0 != 82 or m1 != 68 or m2 != 66 or m3 != 84
+      return res.Result[Bool, String].err("invalid snapshot header magic")
+    end
+    ver = rd.read_u32()
+    if rd.failed or ver != snapshot_version
+      return res.Result[Bool, String].err("unsupported snapshot version")
+    end
+    mname = rd.read_str()
+    if rd.failed or mname != @map.name
+      return res.Result[Bool, String].err("snapshot map '#{mname}' does not match active map '#{@map.name}'")
+    end
+    new_skill = rd.read_i32()
+    if rd.failed or new_skill < 1 or new_skill > 5
+      return res.Result[Bool, String].err("invalid snapshot skill level")
+    end
+    new_rng = rd.read_u32()
+    new_el = rd.read_i32()
+    new_next_id = rd.read_i32()
+
+    p = default_player_state()
+    p.x = rd.read_i32(); p.y = rd.read_i32(); p.z = rd.read_i32()
+    p.vx = rd.read_i32(); p.vy = rd.read_i32(); p.vz = rd.read_i32()
+    p.angle = rd.read_u32(); p.pitch_px = rd.read_i32(); p.view_z = rd.read_i32()
+    p.bob_phase = rd.read_f64(); p.bob_amp = rd.read_f64()
+    if rd.failed or p.bob_phase != p.bob_phase or p.bob_amp != p.bob_amp
+      return res.Result[Bool, String].err("corrupt snapshot player float state")
+    end
+    p.health = rd.read_i32(); p.armor = rd.read_i32(); p.armor_type = rd.read_i32()
+    p.has_blue_key = rd.read_bool(); p.has_yellow_key = rd.read_bool(); p.has_red_key = rd.read_bool()
+    p.ammo_bullets = rd.read_i32(); p.ammo_shells = rd.read_i32(); p.ammo_rockets = rd.read_i32(); p.ammo_cells = rd.read_i32()
+    wi: Usize = 0
+    while wi < 9
+      p.owned_weapons[wi] = rd.read_bool()
+      wi += 1
+    end
+    p.active_weapon = weapon_from_i32(rd.read_i32())
+    p.weapon_cooldown = rd.read_i32(); p.flash_tics = rd.read_i32()
+    p.damage_tint = rd.read_i32(); p.pickup_tint = rd.read_i32()
+    p.radsuit_tics = rd.read_i32(); p.invuln_tics = rd.read_i32()
+    p.status_message = rd.read_str(); p.message_tics = rd.read_i32()
+    p.dead = rd.read_bool(); p.exited_level = rd.read_bool(); p.secret_exit = rd.read_bool()
+    p.kills = rd.read_i32(); p.total_kills = rd.read_i32()
+    p.items = rd.read_i32(); p.total_items = rd.read_i32()
+    p.secrets = rd.read_i32(); p.total_secrets = rd.read_i32()
+    p.level_tics = rd.read_i32()
+
+    sec_cnt = rd.read_u32().to_usize
+    if rd.failed or sec_cnt != @map.sectors.len
+      return res.Result[Bool, String].err("snapshot sector count mismatch")
+    end
+    new_sec_f = Array[fx.Fixed].new()
+    new_sec_c = Array[fx.Fixed].new()
+    new_sec_l = Array[I32].new()
+    new_sec_sp = Array[I32].new()
+    si: Usize = 0
+    while si < sec_cnt
+      new_sec_f.push(rd.read_i32())
+      new_sec_c.push(rd.read_i32())
+      new_sec_l.push(rd.read_i32())
+      new_sec_sp.push(rd.read_i32())
+      si += 1
+    end
+
+    ld_cnt = rd.read_u32().to_usize
+    if rd.failed or ld_cnt != @map.linedefs.len
+      return res.Result[Bool, String].err("snapshot linedef count mismatch")
+    end
+    new_ld_sp = Array[I32].new()
+    li: Usize = 0
+    while li < ld_cnt
+      new_ld_sp.push(rd.read_i32())
+      li += 1
+    end
+
+    tk_cnt = rd.read_u32().to_usize
+    if rd.failed or tk_cnt > 100000
+      return res.Result[Bool, String].err("invalid snapshot thinker count")
+    end
+    new_tks = Array[SectorThinker].new()
+    ti: Usize = 0
+    while ti < tk_cnt
+      tk_active = rd.read_bool()
+      tk_sec = rd.read_i32()
+      tk_kind = thinker_kind_from_i32(rd.read_i32())
+      tk_phase = rd.read_i32()
+      tk_speed = rd.read_i32()
+      tk_target = rd.read_i32()
+      tk_start = rd.read_i32()
+      tk_wait = rd.read_i32()
+      tk_timer = rd.read_i32()
+      if rd.failed
+        return res.Result[Bool, String].err("snapshot thinkers truncated")
+      end
+      if tk_sec < 0 or tk_sec.to_usize >= @map.sectors.len
+        return res.Result[Bool, String].err("snapshot thinker sector index out of bounds")
+      end
+      new_tks.push(SectorThinker {
+        active: tk_active,
+        sector_idx: tk_sec,
+        kind: tk_kind,
+        phase: tk_phase,
+        speed: tk_speed,
+        target_h: tk_target,
+        start_h: tk_start,
+        wait_tics: tk_wait,
+        timer: tk_timer
+      })
+      ti += 1
+    end
+
+    ac_cnt = rd.read_u32().to_usize
+    if rd.failed or ac_cnt > 100000
+      return res.Result[Bool, String].err("invalid snapshot actor count")
+    end
+    new_actors = Array[Actor].new()
+    ai: Usize = 0
+    while ai < ac_cnt
+      a_id = rd.read_i32()
+      a_kind = actor_kind_from_i32(rd.read_i32())
+      a_state = actor_state_from_i32(rd.read_i32())
+      a_x = rd.read_i32(); a_y = rd.read_i32(); a_z = rd.read_i32()
+      a_vx = rd.read_i32(); a_vy = rd.read_i32(); a_vz = rd.read_i32()
+      a_ang = rd.read_u32()
+      a_rad = rd.read_i32(); a_ht = rd.read_i32()
+      a_hp = rd.read_i32(); a_mhp = rd.read_i32()
+      a_st = rd.read_i32(); a_af = rd.read_i32()
+      a_tid = rd.read_i32(); a_pc = rd.read_i32()
+      a_pfx = rd.read_str()
+      a_sh = rd.read_bool(); a_sol = rd.read_bool()
+      a_ck = rd.read_bool(); a_ci = rd.read_bool(); a_ip = rd.read_bool()
+      a_ib = rd.read_bool(); a_bt = rd.read_i32(); a_bn = rd.read_str()
+      if rd.failed
+        return res.Result[Bool, String].err("snapshot actors truncated")
+      end
+      new_actors.push(Actor {
+        id: a_id,
+        kind: a_kind,
+        state: a_state,
+        x: a_x,
+        y: a_y,
+        z: a_z,
+        vx: a_vx,
+        vy: a_vy,
+        vz: a_vz,
+        angle: a_ang,
+        radius: a_rad,
+        height: a_ht,
+        health: a_hp,
+        max_health: a_mhp,
+        state_tics: a_st,
+        anim_frame: a_af,
+        fire_flash_tics: 0,
+        target_id: a_tid,
+        pain_chance: a_pc,
+        sprite_prefix: a_pfx,
+        shootable: a_sh,
+        solid: a_sol,
+        count_kill: a_ck,
+        count_item: a_ci,
+        is_pickup: a_ip,
+        is_boss: a_ib,
+        boss_tier: a_bt,
+        boss_name: a_bn
+      })
+      ai += 1
+    end
+
+    pr_cnt = rd.read_u32().to_usize
+    if rd.failed or pr_cnt > 100000
+      return res.Result[Bool, String].err("invalid snapshot projectile count")
+    end
+    new_projs = Array[Projectile].new()
+    pi: Usize = 0
+    while pi < pr_cnt
+      pr_act = rd.read_bool()
+      pr_own = rd.read_i32()
+      pr_r = rd.read_bool(); pr_pl = rd.read_bool()
+      pr_x = rd.read_i32(); pr_y = rd.read_i32(); pr_z = rd.read_i32()
+      pr_vx = rd.read_i32(); pr_vy = rd.read_i32(); pr_vz = rd.read_i32()
+      pr_dmg = rd.read_i32(); pr_sr = rd.read_i32()
+      pr_pfx = rd.read_str()
+      pr_ttl = rd.read_i32()
+      if rd.failed
+        return res.Result[Bool, String].err("snapshot projectiles truncated")
+      end
+      new_projs.push(Projectile {
+        active: pr_act,
+        owner_id: pr_own,
+        is_rocket: pr_r,
+        is_plasma: pr_pl,
+        x: pr_x,
+        y: pr_y,
+        z: pr_z,
+        vx: pr_vx,
+        vy: pr_vy,
+        vz: pr_vz,
+        damage: pr_dmg,
+        splash_radius: pr_sr,
+        sprite_prefix: pr_pfx,
+        ttl_tics: pr_ttl
+      })
+      pi += 1
+    end
+
+    if rd.failed
+      return res.Result[Bool, String].err("snapshot payload truncated")
+    end
+
+    # Commit restored state atomically
+    @skill = new_skill
+    @rng_state = new_rng
+    @extra_light = new_el
+    @next_actor_id = new_next_id
+    @player = p
+    si = 0
+    while si < sec_cnt
+      s = @map.sectors[si]
+      s.floor_h = new_sec_f[si]
+      s.ceil_h = new_sec_c[si]
+      s.light_level = new_sec_l[si]
+      s.special = new_sec_sp[si]
+      @map.sectors[si] = s
+      si += 1
+    end
+    li = 0
+    while li < ld_cnt
+      ld = @map.linedefs[li]
+      ld.special = new_ld_sp[li]
+      @map.linedefs[li] = ld
+      li += 1
+    end
+    @thinkers = new_tks
+    @actors = new_actors
+    @projectiles = new_projs
+    @effects = Array[EffectSprite].new()
+    @sound_events = Array[SoundEvent].new()
+    res.Result[Bool, String].ok(true)
+  end
+end
+
+def from_map(map: mapmod.MapData, skill: I32) -> WorldState
+  WorldState.new(map, skill)
+end

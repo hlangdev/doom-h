@@ -1,0 +1,73 @@
+redoubt
+Copyright (c) 2026 buntatoes (https://github.com/hlangdev/redoubt)
+
+This software is licensed under the BSD 3-Clause License.
+See the LICENSE file in this repository for full terms.
+
+========================================================================
+Dependencies and First-Party Runtime Components
+========================================================================
+
+1. hllibs (hlwin, hl_audio, hl_gamepad, hl_cli)
+   Upstream: https://github.com/hlangdev/hllibs
+   License:  Apache License, Version 2.0
+   Usage:    External packages referenced via h.toml for cross-platform
+             windowing, audio output, gamepad input, and CLI parsing.
+
+2. Osmium Runtime Utilities (src/osmium/)
+   Modules:  hal_clock.hln, hal_mem.hln, job_system.hln, png_codec.hln
+   Author:   buntatoes (first-party runtime utilities shared across projects)
+   License:  Distributed in this repository under the BSD 3-Clause License.
+
+========================================================================
+Optional Third-Party Game Data (Not Bundled in This Repository)
+========================================================================
+
+Freedoom (https://freedoom.github.io / https://github.com/freedoom/freedoom)
+License: BSD-3-Clause
+
+No Freedoom WAD files are committed to this repository. The POSIX and
+Windows installers (scripts/install.sh and scripts/install.ps1) can
+optionally download Freedoom 0.13.0 WAD files for local play and install
+FREEDOOM-COPYING.txt alongside them under the following notice:
+
+  Copyright (c) 2001-2024
+  Contributors to the Freedoom project. All rights reserved.
+
+  Redistribution and use in source and binary forms, with or without
+  modification, are permitted provided that the following conditions are
+  met:
+
+    * Redistributions of source code must retain the above copyright
+      notice, this list of conditions and the following disclaimer.
+    * Redistributions in binary form must reproduce the above copyright
+      notice, this list of conditions and the following disclaimer in the
+      documentation and/or other materials provided with the distribution.
+    * Neither the name of the Freedoom project nor the names of its
+      contributors may be used to endorse or promote products derived from
+      this software without specific prior written permission.
+
+  THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS
+  IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+  TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A
+  PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER
+  OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL,
+  EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
+  PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR
+  PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+  LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+  NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+  SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+========================================================================
+Format Interoperability and Non-Affiliation Notice
+========================================================================
+
+redoubt implements independent loaders for the public IWAD/PWAD archive,
+binary BSP map, column-post patch, and DMX format-3 digital audio data
+formats for interoperability with user-supplied game data such as Freedoom.
+
+redoubt is an independent project written from scratch in H and is not
+affiliated with, sponsored by, or endorsed by id Software LLC or ZeniMax
+Media Inc. No commercial WAD files, proprietary assets, or third-party
+engine source code are included in this repository.

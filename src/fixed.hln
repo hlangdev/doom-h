@@ -1,0 +1,186 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Standalone 16.16 fixed-point math and Binary Angle Measurement (BAM) trig tables.
+
+import "std/math" as math
+
+type Fixed = I32
+type Bam = U32
+
+const fracbits: I32 = 16
+const fracunit: I32 = 65536
+const fixed_max: Fixed = 2147483647
+const fixed_min: Fixed = -2147483647 - 1
+
+const ang45: Bam = 0x20000000
+const ang90: Bam = 0x40000000
+const ang180: Bam = 0x80000000
+const ang270: Bam = 0xC0000000
+
+const fineangles: Usize = 8192
+const finemask: U32 = 8191
+const angletofineshift: U32 = 19
+
+@[nogc]
+def fixed_clamp_i64(v: I64) -> Fixed
+  if v > 2147483647
+    return fixed_max
+  end
+  if v < -2147483648
+    return fixed_min
+  end
+  v.to_i32
+end
+
+@[nogc]
+def fixed_from_i32(v: I32) -> Fixed
+  fixed_clamp_i64(v.to_i64 << 16)
+end
+
+@[nogc]
+def fixed_from_f64(v: F64) -> Fixed
+  if v != v
+    return 0
+  end
+  scaled = v * 65536.0
+  if scaled >= 2147483647.0
+    return fixed_max
+  end
+  if scaled <= -2147483648.0
+    return fixed_min
+  end
+  if scaled >= 0.0
+    return (scaled + 0.5).to_i64.to_i32
+  end
+  (scaled - 0.5).to_i64.to_i32
+end
+
+@[nogc]
+def fixed_to_i32(v: Fixed) -> I32
+  v >> 16
+end
+
+@[nogc]
+def fixed_to_f64(v: Fixed) -> F64
+  v.to_f64 / 65536.0
+end
+
+@[nogc]
+def fixed_abs(v: Fixed) -> Fixed
+  if v < 0
+    if v == fixed_min
+      return fixed_max
+    end
+    return -v
+  end
+  v
+end
+
+@[nogc]
+def fixed_mul(a: Fixed, b: Fixed) -> Fixed
+  prod: I64 = a.to_i64 * b.to_i64
+  fixed_clamp_i64(prod >> 16)
+end
+
+@[nogc]
+def fixed_div(a: Fixed, b: Fixed) -> Fixed
+  if b == 0
+    if a < 0
+      return fixed_min
+    end
+    return fixed_max
+  end
+  num: I64 = a.to_i64 << 16
+  q: I64 = num / b.to_i64
+  fixed_clamp_i64(q)
+end
+
+@[nogc]
+def bam_from_degrees(deg: I32) -> Bam
+  d = deg % 360
+  if d < 0
+    d += 360
+  end
+  ((d.to_u64 * 4294967296) / 360).to_u32
+end
+
+@[nogc]
+def point_to_angle(dx: Fixed, dy: Fixed) -> Bam
+  if dx == 0 and dy == 0
+    return 0
+  end
+  rad = math.atan2_f64(dy.to_f64, dx.to_f64)
+  if rad < 0.0
+    rad = rad + math.tau
+  end
+  scaled = (rad / math.tau) * 4294967296.0
+  ((scaled + 0.5).to_u64 & 0xFFFFFFFF).to_u32
+end
+
+@[nogc]
+def approx_dist(dx: Fixed, dy: Fixed) -> Fixed
+  ax = fixed_abs(dx).to_i64
+  ay = fixed_abs(dy).to_i64
+  if ax < ay
+    return fixed_clamp_i64(ay + (ax >> 1))
+  end
+  fixed_clamp_i64(ax + (ay >> 1))
+end
+
+class FineTrigTables
+  finesine: Array[Fixed]
+  finecosine: Array[Fixed]
+  finetangent: Array[Fixed]
+
+  def initialize()
+    @finesine = Array[Fixed].new()
+    @finecosine = Array[Fixed].new()
+    @finetangent = Array[Fixed].new()
+
+    i: Usize = 0
+    while i < fineangles
+      ang = ((i.to_f64 + 0.5) * math.tau) / fineangles.to_f64
+      @finesine.push(fixed_from_f64(math.sin_f64(ang)))
+      @finecosine.push(fixed_from_f64(math.cos_f64(ang)))
+      i += 1
+    end
+
+    half = fineangles / 2
+    t: Usize = 0
+    while t < half
+      # Center index 2048 corresponds to 0 rad; range spans (-pi/2, +pi/2)
+      ang = ((t.to_f64 - 2048.0 + 0.5) * math.pi) / half.to_f64
+      tv = math.tan_f64(ang)
+      if tv > 32767.0
+        @finetangent.push(fixed_max)
+      elsif tv < -32768.0
+        @finetangent.push(fixed_min)
+      else
+        @finetangent.push(fixed_from_f64(tv))
+      end
+      t += 1
+    end
+  end
+end
+
+@[nogc]
+def fine_sin(tables: FineTrigTables, bam: Bam) -> Fixed
+  idx = ((bam >> angletofineshift) & finemask).to_usize
+  tables.finesine[idx]
+end
+
+@[nogc]
+def fine_cos(tables: FineTrigTables, bam: Bam) -> Fixed
+  idx = ((bam >> angletofineshift) & finemask).to_usize
+  tables.finecosine[idx]
+end
+
+@[nogc]
+def fine_tan(tables: FineTrigTables, fine_idx: Usize) -> Fixed
+  idx = fine_idx
+  if idx >= 4096
+    idx = 4095
+  end
+  tables.finetangent[idx]
+end

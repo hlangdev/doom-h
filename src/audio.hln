@@ -1,0 +1,290 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Standalone 16-voice spatial DMX digital sound engine built on hl_audio.
+# Decodes DMX format-3 lumps to 48 kHz AudioClips, computes 2D spatial
+# gain and stereo panning, mixes up to 16 concurrent voices, and streams to
+# the active hl_audio AudioSink (with headless NullAudioDevice fallback).
+
+import "std/math" as math
+import "hl_audio/lib" as hlaudio
+import "fixed" as fx
+import "wad" as wad
+import "physics" as phys
+import "world" as wld
+
+const output_sample_rate: U32 = 48000
+const output_channels: U32 = 2
+const max_voices: Usize = 16
+
+class AudioEngine
+  wad_arch: wad.WadArchive
+  mixer: hlaudio.AudioMixer
+  sink: hlaudio.AudioSink?
+  cache_names: Array[String]
+  cache_clips: Array[hlaudio.AudioClip]
+  voice_ids: Array[U64]
+  mix_buf: Array[F32]
+  volume: F32
+  open_flag: Bool
+  last_mix_nonzero: Usize
+  total_frames_pumped: U64
+
+  def initialize(@wad_arch: wad.WadArchive, enabled: Bool)
+    @mixer = hlaudio.AudioMixer.new(output_sample_rate, output_channels)
+    @sink = nil
+    @cache_names = Array[String].new()
+    @cache_clips = Array[hlaudio.AudioClip].new()
+    @voice_ids = Array[U64].new()
+    @mix_buf = Array[F32].new()
+    @volume = 0.85.to_f32
+    @mixer.set_master_gain(@volume)
+    @open_flag = false
+    @last_mix_nonzero = 0
+    @total_frames_pumped = 0
+
+    if enabled
+      match hlaudio.open_sink_auto(output_sample_rate, output_channels)
+      when .ok(s)
+        @sink = s
+        @open_flag = true
+      when .err(_)
+        match hlaudio.open_sink_null(output_sample_rate, output_channels)
+        when .ok(ns)
+          @sink = ns
+          @open_flag = true
+        when .err(_)
+        end
+      end
+    else
+      match hlaudio.open_sink_null(output_sample_rate, output_channels)
+      when .ok(ns)
+        @sink = ns
+        @open_flag = true
+      when .err(_)
+      end
+    end
+  end
+
+  def is_open() -> Bool
+    @open_flag
+  end
+
+  def cached_sound_count() -> Usize
+    @cache_names.len
+  end
+
+  def active_voices() -> Usize
+    @mixer.active_voice_count()
+  end
+
+  def load_clip(name: String) -> hlaudio.AudioClip?
+    norm = wad.normalize_lump_name(name)
+    if norm.len == 0
+      return nil
+    end
+
+    i: Usize = 0
+    while i < @cache_names.len
+      if @cache_names[i] == norm
+        return @cache_clips[i]
+      end
+      i += 1
+    end
+
+    lump_idx = @wad_arch.find_lump(norm)
+    if lump_idx < 0
+      return nil
+    end
+    dmx_res = @wad_arch.decode_dmx_sound(lump_idx)
+    match dmx_res
+    when .err(_)
+      return nil
+    when .ok(dmx)
+      if dmx.samples_u8.len == 0
+        return nil
+      end
+      mono = Array[F32].new()
+      k: Usize = 0
+      while k < dmx.samples_u8.len
+        s = (dmx.samples_u8[k].to_f32 - 128.0.to_f32) / 128.0.to_f32
+        mono.push(s)
+        k += 1
+      end
+
+      final_samples = mono
+      final_rate = dmx.sample_rate
+      if dmx.sample_rate != output_sample_rate
+        r_res = hlaudio.resample_linear_f32(mono.as_slice, 1, dmx.sample_rate, output_sample_rate)
+        match r_res
+        when .ok(resamp)
+          final_samples = resamp
+          final_rate = output_sample_rate
+        when .err(_)
+        end
+      end
+
+      clip = hlaudio.AudioClip.new(final_samples, final_rate, 1)
+      @cache_names.push(norm)
+      @cache_clips.push(clip)
+      return clip
+    end
+  end
+
+  def enforce_voice_limit() -> Void
+    # Evict oldest tracked voices while mixer exceeds 16-voice polyphony cap
+    while @mixer.voice_count() >= max_voices and @voice_ids.len > 0
+      oldest = @voice_ids[0]
+      _ = @mixer.remove_voice(oldest)
+      next_ids = Array[U64].new()
+      i: Usize = 1
+      while i < @voice_ids.len
+        next_ids.push(@voice_ids[i])
+        i += 1
+      end
+      @voice_ids = next_ids
+    end
+  end
+
+  def play_sfx(
+    name: String,
+    listener_x: fx.Fixed,
+    listener_y: fx.Fixed,
+    listener_angle: fx.Bam,
+    src_x: fx.Fixed,
+    src_y: fx.Fixed,
+    from_player: Bool
+  ) -> Bool
+    if !@open_flag
+      return false
+    end
+    clip_opt = self.load_clip(name)
+    if clip_opt == nil
+      return false
+    end
+    clip: hlaudio.AudioClip = clip_opt
+
+    gain: F32 = 1.0.to_f32
+    pan: F32 = 0.0.to_f32
+    if !from_player
+      rad = phys.angle_to_radians(listener_angle)
+      fwd_x = math.cos_f64(rad).to_f32
+      fwd_z = (-math.sin_f64(rad)).to_f32
+
+      lx = fx.fixed_to_f64(listener_x).to_f32
+      lz = (-fx.fixed_to_f64(listener_y)).to_f32
+      sx = fx.fixed_to_f64(src_x).to_f32
+      sz = (-fx.fixed_to_f64(src_y)).to_f32
+
+      listener = hlaudio.SpatialListener.new(
+        hlaudio.Vec3.new(lx, 0.0.to_f32, lz),
+        hlaudio.Vec3.new(fwd_x, 0.0.to_f32, fwd_z),
+        hlaudio.Vec3.new(0.0.to_f32, 1.0.to_f32, 0.0.to_f32)
+      )
+      source = hlaudio.spatial_source_at(
+        sx, 0.0.to_f32, sz,
+        128.0.to_f32, 1600.0.to_f32, 1.0.to_f32,
+        hlaudio.DistanceModel.linear_clamped
+      )
+      mix = hlaudio.compute_spatial_gain_pan(listener, source)
+      gain = mix.gain
+      pan = mix.pan
+      if !(gain >= 0.0.to_f32)
+        gain = 0.0.to_f32
+      end
+      if !(pan >= -1.0.to_f32 and pan <= 1.0.to_f32)
+        pan = 0.0.to_f32
+      end
+      if gain <= 0.01.to_f32
+        return false
+      end
+    end
+
+    self.enforce_voice_limit()
+    voice = @mixer.add_clip(clip, gain, pan, false)
+    voice.play()
+    @voice_ids.push(voice.id)
+    true
+  end
+
+  def play_world_events(world: wld.WorldState) -> I32
+    events = world.drain_sound_events()
+    played: I32 = 0
+    i: Usize = 0
+    while i < events.len
+      ev = events[i]
+      if self.play_sfx(
+        ev.sfx_name,
+        world.player.x,
+        world.player.y,
+        world.player.angle,
+        ev.x,
+        ev.y,
+        ev.from_player
+      )
+        played += 1
+      end
+      i += 1
+    end
+    played
+  end
+
+  def pump(frames: Usize) -> I32
+    if !@open_flag or frames == 0
+      @last_mix_nonzero = 0
+      return 0
+    end
+    needed = frames * output_channels.to_usize
+    while @mix_buf.len < needed
+      @mix_buf.push(0.0.to_f32)
+    end
+    view = @mix_buf.slice(0, needed)
+    got = @mixer.mix_interleaved_f32(view)
+
+    nz: Usize = 0
+    si: Usize = 0
+    lim = got * output_channels.to_usize
+    while si < lim
+      v = view[si]
+      if v > 0.00001.to_f32 or v < -0.00001.to_f32
+        nz += 1
+      end
+      si += 1
+    end
+    @last_mix_nonzero = nz
+
+    s_opt = @sink
+    if s_opt != nil and got > 0
+      s: hlaudio.AudioSink = s_opt
+      if s.is_open()
+        _ = s.write_frames(view)
+      end
+    end
+    @total_frames_pumped += got.to_u64
+    got.to_i32
+  end
+
+  def set_volume(vol: F32) -> Void
+    v = vol
+    if !(v >= 0.0.to_f32) v = 0.0.to_f32 end
+    if v > 2.0.to_f32 v = 2.0.to_f32 end
+    @volume = v
+    @mixer.set_master_gain(@volume)
+  end
+
+  def close() -> Void
+    @mixer.clear_voices()
+    @voice_ids = Array[U64].new()
+    s_opt = @sink
+    if s_opt != nil
+      s: hlaudio.AudioSink = s_opt
+      s.close()
+      @sink = nil
+    end
+    @open_flag = false
+  end
+end
+
+def open(arch: wad.WadArchive, enabled: Bool) -> AudioEngine
+  AudioEngine.new(arch, enabled)
+end

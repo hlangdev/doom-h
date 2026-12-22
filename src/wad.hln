@@ -1,0 +1,785 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Bounds-checked IWAD/PWAD archive, PLAYPAL, COLORMAP, Patch,
+# composite WallTexture (PNAMES/TEXTURE1/TEXTURE2), Flat, Sprite, and DMX audio loader.
+
+import "std/binary" as bin
+import "std/fs" as fs
+import "std/result" as res
+
+const palette_count: Usize = 14
+const palette_colors: Usize = 256
+const colormap_count: Usize = 34
+const flat_size: Usize = 4096
+const max_wad_lumps: Usize = 1000000
+const max_patch_dim: I32 = 4096
+
+struct WadLump
+  name: String
+  file_pos: Usize
+  size: Usize
+  source_idx: Usize
+end
+
+# Column-major decoded picture patch: index = x * height + y.
+# Explicit opaque mask (0 = transparent, 1 = solid) ensures palette index 247/255
+# is never confused with transparency.
+struct Patch
+  width: I32
+  height: I32
+  left_offset: I32
+  top_offset: I32
+  pixels: Array[U8]
+  opaque: Array[U8]
+end
+
+# Column-major composite wall texture: index = x * height + y.
+struct WallTexture
+  name: String
+  width: I32
+  height: I32
+  pixels: Array[U8]
+  opaque: Array[U8]
+end
+
+# Row-major 64x64 floor/ceiling flat texture (4096 bytes).
+struct FlatTexture
+  name: String
+  pixels: Array[U8]
+end
+
+# Decoded DMX digital sound effect (8-bit unsigned PCM centered at 128).
+struct DmxSound
+  name: String
+  sample_rate: U32
+  samples_u8: Array[U8]
+end
+
+@[nogc]
+def patch_pixel_at(p: Patch, x: I32, y: I32) -> U8
+  if x < 0 or y < 0 or x >= p.width or y >= p.height
+    return 0
+  end
+  p.pixels[(x * p.height + y).to_usize]
+end
+
+@[nogc]
+def patch_is_opaque(p: Patch, x: I32, y: I32) -> Bool
+  if x < 0 or y < 0 or x >= p.width or y >= p.height
+    return false
+  end
+  p.opaque[(x * p.height + y).to_usize] != 0
+end
+
+@[nogc]
+def read_i16_le(buf: Slice[U8], off: Usize) -> I16
+  u = bin.get_u16_le(buf, off)
+  bitcast[I16](u)
+end
+
+@[nogc]
+def ascii_upper(b: U8) -> U8
+  if b >= 97 and b <= 122
+    return b - 32
+  end
+  b
+end
+
+def normalize_lump_name(name: String) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < name.len and i < 8
+    ch = name[i]
+    if ch == 0
+      break
+    end
+    out.push(ascii_upper(ch))
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def parse_lump_name_8(buf: Slice[U8], off: Usize) -> String
+  out = Array[U8].new()
+  i: Usize = 0
+  while i < 8 and off + i < buf.len
+    ch = buf[off + i]
+    if ch == 0
+      break
+    end
+    out.push(ascii_upper(ch))
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def default_palette_0() -> Array[U32]
+  pal = Array[U32].new()
+  i: Usize = 0
+  while i < palette_colors
+    v = i.to_u32
+    pal.push(0xFF000000 | (v << 16) | (v << 8) | v)
+    i += 1
+  end
+  pal
+end
+
+def identity_colormap() -> Array[U8]
+  cm = Array[U8].new()
+  i: Usize = 0
+  while i < palette_colors
+    cm.push(i.to_u8)
+    i += 1
+  end
+  cm
+end
+
+def decode_patch_bytes(data: Slice[U8]) -> res.Result[Patch, String]
+  if data.len < 8
+    return res.Result[Patch, String].err("patch lump shorter than 8-byte header")
+  end
+  w = read_i16_le(data, 0).to_i32
+  h = read_i16_le(data, 2).to_i32
+  left_off = read_i16_le(data, 4).to_i32
+  top_off = read_i16_le(data, 6).to_i32
+  if w <= 0 or h <= 0 or w > max_patch_dim or h > max_patch_dim
+    return res.Result[Patch, String].err("patch dimensions out of range")
+  end
+  col_table_end: Usize = 8 + w.to_usize * 4
+  if col_table_end > data.len
+    return res.Result[Patch, String].err("patch column offset table truncated")
+  end
+
+  total = w.to_usize * h.to_usize
+  pixels = Array[U8].new()
+  opaque = Array[U8].new()
+  k: Usize = 0
+  while k < total
+    pixels.push(0)
+    opaque.push(0)
+    k += 1
+  end
+
+  max_posts_per_col = h + 256
+  x: I32 = 0
+  while x < w
+    col_off = bin.get_u32_le(data, 8 + x.to_usize * 4).to_usize
+    if col_off >= data.len
+      return res.Result[Patch, String].err("patch column offset out of bounds")
+    end
+    pos = col_off
+    prev_top: I32 = -1
+    posts: I32 = 0
+    while pos < data.len
+      if posts > max_posts_per_col
+        return res.Result[Patch, String].err("patch column exceeded post limit")
+      end
+      topdelta = data[pos].to_i32
+      if topdelta == 0xFF
+        break
+      end
+      if pos + 4 > data.len
+        return res.Result[Patch, String].err("patch post header truncated")
+      end
+      run_len = data[pos + 1].to_i32
+      if pos + 4 + run_len.to_usize > data.len
+        return res.Result[Patch, String].err("patch post pixels truncated")
+      end
+      row = topdelta
+      if prev_top >= 0 and topdelta <= prev_top
+        row = prev_top + topdelta
+      end
+      prev_top = row
+
+      j: I32 = 0
+      while j < run_len
+        py = row + j
+        if py >= 0 and py < h
+          idx = (x * h + py).to_usize
+          pixels[idx] = data[pos + 3 + j.to_usize]
+          opaque[idx] = 1
+        end
+        j += 1
+      end
+      pos += 4 + run_len.to_usize
+      posts += 1
+    end
+    x += 1
+  end
+
+  res.Result[Patch, String].ok(Patch {
+    width: w,
+    height: h,
+    left_offset: left_off,
+    top_offset: top_off,
+    pixels: pixels,
+    opaque: opaque
+  })
+end
+
+def decode_dmx_bytes(name: String, data: Slice[U8]) -> res.Result[DmxSound, String]
+  if data.len < 8
+    return res.Result[DmxSound, String].err("DMX sound lump shorter than 8-byte header")
+  end
+  fmt = bin.get_u16_le(data, 0)
+  if fmt != 3
+    return res.Result[DmxSound, String].err("unsupported DMX sound format (expected 3)")
+  end
+  sample_rate = bin.get_u16_le(data, 2).to_u32
+  if sample_rate == 0
+    return res.Result[DmxSound, String].err("invalid DMX sample rate 0")
+  end
+  sample_count = bin.get_u32_le(data, 4).to_usize
+  if 8 + sample_count > data.len
+    return res.Result[DmxSound, String].err("DMX sound payload truncated")
+  end
+
+  # Strip standard 16-byte leading and trailing pad bytes when present
+  start_off: Usize = 8
+  eff_len: Usize = sample_count
+  if sample_count > 32
+    start_off = 24
+    eff_len = sample_count - 32
+  end
+
+  samples = Array[U8].new()
+  i: Usize = 0
+  while i < eff_len
+    samples.push(data[start_off + i])
+    i += 1
+  end
+
+  res.Result[DmxSound, String].ok(DmxSound {
+    name: normalize_lump_name(name),
+    sample_rate: sample_rate,
+    samples_u8: samples
+  })
+end
+
+class WadArchive
+  is_iwad: Bool
+  sources: Array[Array[U8]]
+  lumps: Array[WadLump]
+  palettes: Array[Array[U32]]
+  colormaps: Array[Array[U8]]
+  textures: Array[WallTexture]
+  flats: Array[FlatTexture]
+
+  def initialize()
+    @is_iwad = true
+    @sources = Array[Array[U8]].new()
+    @lumps = Array[WadLump].new()
+    @palettes = Array[Array[U32]].new()
+    @colormaps = Array[Array[U8]].new()
+    @textures = Array[WallTexture].new()
+    @flats = Array[FlatTexture].new()
+  end
+
+  def merge_pwad(path: String) -> res.Result[Bool, String]
+    bytes_res = fs.read_bytes(path)
+    match bytes_res
+    when .err(msg)
+      return res.Result[Bool, String].err("failed to read PWAD '#{path}': #{msg}")
+    when .ok(bytes)
+      return self.merge_pwad_bytes(bytes)
+    end
+  end
+
+  def merge_pwad_bytes(bytes: Array[U8]) -> res.Result[Bool, String]
+    parse_res = self.append_wad_bytes(bytes, false)
+    match parse_res
+    when .err(msg)
+      return res.Result[Bool, String].err(msg)
+    when .ok(_)
+      self.build_resources()
+      return res.Result[Bool, String].ok(true)
+    end
+  end
+
+  def append_wad_bytes(bytes: Array[U8], require_any_header: Bool) -> res.Result[Bool, String]
+    _ = require_any_header
+    sl = bytes.as_slice
+    if sl.len < 12
+      return res.Result[Bool, String].err("WAD shorter than 12-byte header")
+    end
+    is_iw = sl[0] == 73 and sl[1] == 87 and sl[2] == 65 and sl[3] == 68
+    is_pw = sl[0] == 80 and sl[1] == 87 and sl[2] == 65 and sl[3] == 68
+    if !is_iw and !is_pw
+      return res.Result[Bool, String].err("invalid WAD magic (expected IWAD or PWAD)")
+    end
+
+    num_lumps_raw = bin.get_u32_le(sl, 4).to_usize
+    dir_ofs = bin.get_u32_le(sl, 8).to_usize
+    if num_lumps_raw > max_wad_lumps
+      return res.Result[Bool, String].err("WAD lump count exceeds safety limit")
+    end
+    dir_bytes = num_lumps_raw * 16
+    if dir_ofs > sl.len or dir_bytes > sl.len - dir_ofs
+      return res.Result[Bool, String].err("WAD directory table out of bounds")
+    end
+
+    # Validate all entries before mutating archive state
+    parsed = Array[WadLump].new()
+    src_idx = @sources.len
+    i: Usize = 0
+    while i < num_lumps_raw
+      ent_off = dir_ofs + i * 16
+      fpos = bin.get_u32_le(sl, ent_off).to_usize
+      lsz = bin.get_u32_le(sl, ent_off + 4).to_usize
+      if lsz > 0
+        if fpos > sl.len or lsz > sl.len - fpos
+          return res.Result[Bool, String].err("WAD lump #{i} data out of bounds")
+        end
+      end
+      lname = parse_lump_name_8(sl, ent_off + 8)
+      parsed.push(WadLump {
+        name: lname,
+        file_pos: fpos,
+        size: lsz,
+        source_idx: src_idx
+      })
+      i += 1
+    end
+
+    if @sources.len == 0
+      @is_iwad = is_iw
+    end
+    @sources.push(bytes)
+    j: Usize = 0
+    while j < parsed.len
+      @lumps.push(parsed[j])
+      j += 1
+    end
+    res.Result[Bool, String].ok(true)
+  end
+
+  def find_lump(name: String) -> I32
+    target = normalize_lump_name(name)
+    if @lumps.len == 0
+      return -1
+    end
+    i: I64 = @lumps.len.to_i64 - 1
+    while i >= 0
+      if @lumps[i.to_usize].name == target
+        return i.to_i32
+      end
+      i -= 1
+    end
+    -1
+  end
+
+  def find_lump_after(start_idx: I32, name: String) -> I32
+    target = normalize_lump_name(name)
+    if start_idx < -1
+      return -1
+    end
+    i = (start_idx + 1).to_usize
+    while i < @lumps.len
+      if @lumps[i].name == target
+        return i.to_i32
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def find_lump_in_range(start_idx: I32, max_offset: I32, name: String) -> I32
+    target = normalize_lump_name(name)
+    if start_idx < 0 or max_offset <= 0
+      return -1
+    end
+    i: I32 = 1
+    while i <= max_offset
+      idx = (start_idx + i).to_usize
+      if idx >= @lumps.len
+        break
+      end
+      if @lumps[idx].name == target
+        return idx.to_i32
+      end
+      i += 1
+    end
+    -1
+  end
+
+  def lump_bytes(idx: I32) -> Slice[U8]
+    if idx < 0 or idx.to_usize >= @lumps.len
+      empty = Array[U8].new()
+      return empty.as_slice
+    end
+    l = @lumps[idx.to_usize]
+    if l.size == 0 or l.source_idx >= @sources.len
+      empty = Array[U8].new()
+      return empty.as_slice
+    end
+    src = @sources[l.source_idx].as_slice
+    if l.file_pos > src.len or l.size > src.len - l.file_pos
+      empty = Array[U8].new()
+      return empty.as_slice
+    end
+    src.slice(l.file_pos, l.file_pos + l.size)
+  end
+
+  def decode_patch(lump_idx: I32) -> res.Result[Patch, String]
+    if lump_idx < 0 or lump_idx.to_usize >= @lumps.len
+      return res.Result[Patch, String].err("invalid patch lump index")
+    end
+    decode_patch_bytes(self.lump_bytes(lump_idx))
+  end
+
+  def decode_dmx_sound(lump_idx: I32) -> res.Result[DmxSound, String]
+    if lump_idx < 0 or lump_idx.to_usize >= @lumps.len
+      return res.Result[DmxSound, String].err("invalid sound lump index")
+    end
+    decode_dmx_bytes(@lumps[lump_idx.to_usize].name, self.lump_bytes(lump_idx))
+  end
+
+  def find_texture(name: String) -> I32
+    norm = normalize_lump_name(name)
+    if norm.len == 0 or norm == "-"
+      return -1
+    end
+    if @textures.len == 0
+      return -1
+    end
+    i: I64 = @textures.len.to_i64 - 1
+    while i >= 0
+      if @textures[i.to_usize].name == norm
+        return i.to_i32
+      end
+      i -= 1
+    end
+    -1
+  end
+
+  def find_flat(name: String) -> I32
+    norm = normalize_lump_name(name)
+    if norm.len == 0 or norm == "-"
+      return -1
+    end
+    if @flats.len == 0
+      return -1
+    end
+    i: I64 = @flats.len.to_i64 - 1
+    while i >= 0
+      if @flats[i.to_usize].name == norm
+        return i.to_i32
+      end
+      i -= 1
+    end
+    -1
+  end
+
+  def find_sprite_lump(name: String) -> I32
+    target = normalize_lump_name(name)
+    if @lumps.len == 0
+      return -1
+    end
+    in_sprites = false
+    best: I32 = -1
+    i: Usize = 0
+    while i < @lumps.len
+      ln = @lumps[i].name
+      if ln == "S_START" or ln == "SS_START"
+        in_sprites = true
+      elsif ln == "S_END" or ln == "SS_END"
+        in_sprites = false
+      elsif in_sprites and ln == target and @lumps[i].size > 0
+        best = i.to_i32
+      end
+      i += 1
+    end
+    if best >= 0
+      return best
+    end
+    self.find_lump(target)
+  end
+
+  @[nogc]
+  def palette_color(pal_idx: I32, color_idx: U8) -> U32
+    if @palettes.len == 0
+      v = color_idx.to_u32
+      return 0xFF000000 | (v << 16) | (v << 8) | v
+    end
+    pi: Usize = 0
+    if pal_idx > 0
+      pi = pal_idx.to_usize
+      if pi >= @palettes.len
+        pi = @palettes.len - 1
+      end
+    end
+    @palettes[pi][color_idx.to_usize]
+  end
+
+  @[nogc]
+  def colormap_index(map_idx: I32, color_idx: U8) -> U8
+    if @colormaps.len == 0
+      return color_idx
+    end
+    mi: Usize = 0
+    if map_idx > 0
+      mi = map_idx.to_usize
+      if mi >= @colormaps.len
+        mi = @colormaps.len - 1
+      end
+    end
+    @colormaps[mi][color_idx.to_usize]
+  end
+
+  def build_resources() -> Void
+    self.load_playpal()
+    self.load_colormap()
+    self.load_flats()
+    self.load_textures()
+  end
+
+  def load_playpal() -> Void
+    @palettes = Array[Array[U32]].new()
+    idx = self.find_lump("PLAYPAL")
+    if idx >= 0
+      data = self.lump_bytes(idx)
+      avail = data.len / 768
+      p: Usize = 0
+      while p < palette_count and p < avail
+        pal = Array[U32].new()
+        base = p * 768
+        c: Usize = 0
+        while c < palette_colors
+          r = data[base + c * 3 + 0].to_u32
+          g = data[base + c * 3 + 1].to_u32
+          b = data[base + c * 3 + 2].to_u32
+          pal.push(0xFF000000 | (r << 16) | (g << 8) | b)
+          c += 1
+        end
+        @palettes.push(pal)
+        p += 1
+      end
+    end
+
+    if @palettes.len == 0
+      @palettes.push(default_palette_0())
+    end
+    while @palettes.len < palette_count
+      base_pal = @palettes[0]
+      dup = Array[U32].new()
+      c: Usize = 0
+      while c < palette_colors
+        dup.push(base_pal[c])
+        c += 1
+      end
+      @palettes.push(dup)
+    end
+  end
+
+  def load_colormap() -> Void
+    @colormaps = Array[Array[U8]].new()
+    idx = self.find_lump("COLORMAP")
+    if idx >= 0
+      data = self.lump_bytes(idx)
+      avail = data.len / 256
+      m: Usize = 0
+      while m < colormap_count and m < avail
+        cm = Array[U8].new()
+        base = m * 256
+        c: Usize = 0
+        while c < palette_colors
+          cm.push(data[base + c])
+          c += 1
+        end
+        @colormaps.push(cm)
+        m += 1
+      end
+    end
+    while @colormaps.len < colormap_count
+      @colormaps.push(identity_colormap())
+    end
+  end
+
+  def load_flats() -> Void
+    @flats = Array[FlatTexture].new()
+    in_flats = false
+    i: Usize = 0
+    while i < @lumps.len
+      l = @lumps[i]
+      if l.name == "F_START" or l.name == "FF_START"
+        in_flats = true
+      elsif l.name == "F_END" or l.name == "FF_END"
+        in_flats = false
+      elsif in_flats and l.size >= flat_size
+        raw = self.lump_bytes(i.to_i32)
+        if raw.len >= flat_size
+          px = Array[U8].new()
+          k: Usize = 0
+          while k < flat_size
+            px.push(raw[k])
+            k += 1
+          end
+          ft = FlatTexture { name: l.name, pixels: px }
+          existing = self.find_flat(l.name)
+          if existing >= 0
+            @flats[existing.to_usize] = ft
+          else
+            @flats.push(ft)
+          end
+        end
+      end
+      i += 1
+    end
+  end
+
+  def load_textures() -> Void
+    @textures = Array[WallTexture].new()
+    pnames_idx = self.find_lump("PNAMES")
+    if pnames_idx < 0
+      return
+    end
+    pnames_data = self.lump_bytes(pnames_idx)
+    if pnames_data.len < 4
+      return
+    end
+    pcount = bin.get_u32_le(pnames_data, 0).to_usize
+    if pcount > 65536 or 4 + pcount * 8 > pnames_data.len
+      return
+    end
+
+    patch_lump_ids = Array[I32].new()
+    patch_cache = Array[Patch?].new()
+    i: Usize = 0
+    while i < pcount
+      pname = parse_lump_name_8(pnames_data, 4 + i * 8)
+      patch_lump_ids.push(self.find_lump(pname))
+      patch_cache.push(nil)
+      i += 1
+    end
+
+    t1 = self.find_lump("TEXTURE1")
+    if t1 >= 0
+      self.parse_texture_lump(t1, patch_lump_ids, patch_cache)
+    end
+    t2 = self.find_lump("TEXTURE2")
+    if t2 >= 0
+      self.parse_texture_lump(t2, patch_lump_ids, patch_cache)
+    end
+  end
+
+  def parse_texture_lump(
+    lump_idx: I32,
+    patch_lump_ids: Array[I32],
+    patch_cache: Array[Patch?]
+  ) -> Void
+    data = self.lump_bytes(lump_idx)
+    if data.len < 4
+      return
+    end
+    num_tex = bin.get_u32_le(data, 0).to_usize
+    if num_tex > 65536 or 4 + num_tex * 4 > data.len
+      return
+    end
+
+    ti: Usize = 0
+    while ti < num_tex
+      ofs = bin.get_u32_le(data, 4 + ti * 4).to_usize
+      if ofs + 22 <= data.len
+        tname = parse_lump_name_8(data, ofs)
+        tw = read_i16_le(data, ofs + 12).to_i32
+        th = read_i16_le(data, ofs + 14).to_i32
+        pcount = read_i16_le(data, ofs + 20).to_i32
+        if tw > 0 and th > 0 and tw <= max_patch_dim and th <= max_patch_dim and pcount >= 0
+          needed = ofs + 22 + pcount.to_usize * 10
+          if needed <= data.len
+            total = tw.to_usize * th.to_usize
+            pixels = Array[U8].new()
+            opaque = Array[U8].new()
+            k: Usize = 0
+            while k < total
+              pixels.push(0)
+              opaque.push(0)
+              k += 1
+            end
+
+            pi: I32 = 0
+            while pi < pcount
+              poff = ofs + 22 + pi.to_usize * 10
+              ox = read_i16_le(data, poff).to_i32
+              oy = read_i16_le(data, poff + 2).to_i32
+              pidx = read_i16_le(data, poff + 4).to_i32
+              if pidx >= 0 and pidx.to_usize < patch_lump_ids.len
+                pu = pidx.to_usize
+                cached_opt = patch_cache[pu]
+                if cached_opt == nil
+                  lid = patch_lump_ids[pu]
+                  if lid >= 0
+                    dec = self.decode_patch(lid)
+                    match dec
+                    when .ok(p)
+                      patch_cache[pu] = p
+                      cached_opt = p
+                    when .err(_)
+                      # Skip malformed patch entry
+                    end
+                  end
+                end
+                if cached_opt != nil
+                  pat: Patch = cached_opt
+                  px: I32 = 0
+                  while px < pat.width
+                    dx = ox + px
+                    if dx >= 0 and dx < tw
+                      py: I32 = 0
+                      while py < pat.height
+                        dy = oy + py
+                        if dy >= 0 and dy < th
+                          sidx = (px * pat.height + py).to_usize
+                          if pat.opaque[sidx] != 0
+                            didx = (dx * th + dy).to_usize
+                            pixels[didx] = pat.pixels[sidx]
+                            opaque[didx] = 1
+                          end
+                        end
+                        py += 1
+                      end
+                    end
+                    px += 1
+                  end
+                end
+              end
+              pi += 1
+            end
+
+            @textures.push(WallTexture {
+              name: tname,
+              width: tw,
+              height: th,
+              pixels: pixels,
+              opaque: opaque
+            })
+          end
+        end
+      end
+      ti += 1
+    end
+  end
+end
+
+def load_iwad(path: String) -> res.Result[WadArchive, String]
+  bytes_res = fs.read_bytes(path)
+  match bytes_res
+  when .err(msg)
+    return res.Result[WadArchive, String].err("failed to read IWAD '#{path}': #{msg}")
+  when .ok(bytes)
+    return load_bytes(bytes)
+  end
+end
+
+def load_bytes(bytes: Array[U8]) -> res.Result[WadArchive, String]
+  arch = WadArchive.new()
+  parse_res = arch.append_wad_bytes(bytes, true)
+  match parse_res
+  when .err(msg)
+    return res.Result[WadArchive, String].err(msg)
+  when .ok(_)
+    arch.build_resources()
+    return res.Result[WadArchive, String].ok(arch)
+  end
+end

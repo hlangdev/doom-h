@@ -1,0 +1,668 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Standalone BLOCKMAP collision, circle movement with step-up and wall sliding,
+# REJECT-accelerated line-of-sight, hitscan wall raycasting, and use-line tracing.
+
+import "std/math" as math
+import "fixed" as fx
+import "map" as mapmod
+
+const player_radius: fx.Fixed = 16 * 65536
+const player_height: fx.Fixed = 56 * 65536
+const max_step_height: fx.Fixed = 24 * 65536
+const eye_height: fx.Fixed = 41 * 65536
+
+struct MoveResult
+  ok: Bool
+  new_x: fx.Fixed
+  new_y: fx.Fixed
+  floor_z: fx.Fixed
+  ceil_z: fx.Fixed
+  dropoff_z: fx.Fixed
+  hit_linedef: I32
+  crossed_specials: Array[I32]
+end
+
+struct HitscanResult
+  hit: Bool
+  hit_actor: I32
+  hit_linedef: I32
+  hit_x: fx.Fixed
+  hit_y: fx.Fixed
+  hit_z: fx.Fixed
+  dist: fx.Fixed
+end
+
+@[nogc]
+def angle_to_radians(angle: fx.Bam) -> F64
+  (angle.to_f64 / 4294967296.0) * math.tau
+end
+
+@[nogc]
+def seg_intersect_t(
+  ax: F64,
+  ay: F64,
+  bx: F64,
+  by: F64,
+  cx: F64,
+  cy: F64,
+  dx: F64,
+  dy: F64
+) -> F64
+  rx = bx - ax
+  ry = by - ay
+  sx = dx - cx
+  sy = dy - cy
+  denom = rx * sy - ry * sx
+  if denom > -0.000000001 and denom < 0.000000001
+    return -1.0
+  end
+  qpx = cx - ax
+  qpy = cy - ay
+  t = (qpx * sy - qpy * sx) / denom
+  u = (qpx * ry - qpy * rx) / denom
+  if t >= 0.0 and t <= 1.0 and u >= -0.000001 and u <= 1.000001
+    return t
+  end
+  -1.0
+end
+
+@[nogc]
+def point_to_seg_dist_sq(px: F64, py: F64, ax: F64, ay: F64, bx: F64, by: F64) -> F64
+  vx = bx - ax
+  vy = by - ay
+  len_sq = vx * vx + vy * vy
+  if len_sq < 0.000000001
+    dx0 = px - ax
+    dy0 = py - ay
+    return dx0 * dx0 + dy0 * dy0
+  end
+  t = ((px - ax) * vx + (py - ay) * vy) / len_sq
+  if t < 0.0
+    t = 0.0
+  elsif t > 1.0
+    t = 1.0
+  end
+  cx = ax + t * vx
+  cy = ay + t * vy
+  dx = px - cx
+  dy = py - cy
+  dx * dx + dy * dy
+end
+
+@[nogc]
+def bbox_overlaps(
+  a_min_x: fx.Fixed,
+  a_min_y: fx.Fixed,
+  a_max_x: fx.Fixed,
+  a_max_y: fx.Fixed,
+  b_min_x: fx.Fixed,
+  b_min_y: fx.Fixed,
+  b_max_x: fx.Fixed,
+  b_max_y: fx.Fixed
+) -> Bool
+  if a_max_x < b_min_x or a_min_x > b_max_x
+    return false
+  end
+  if a_max_y < b_min_y or a_min_y > b_max_y
+    return false
+  end
+  true
+end
+
+def array_contains_i32(arr: Array[I32], v: I32) -> Bool
+  i: Usize = 0
+  while i < arr.len
+    if arr[i] == v
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def blockmap_collect_linedefs(
+  map: mapmod.MapData,
+  min_x: fx.Fixed,
+  min_y: fx.Fixed,
+  max_x: fx.Fixed,
+  max_y: fx.Fixed
+) -> Array[I32]
+  lo_x = min_x
+  hi_x = max_x
+  if lo_x > hi_x
+    lo_x = max_x
+    hi_x = min_x
+  end
+  lo_y = min_y
+  hi_y = max_y
+  if lo_y > hi_y
+    lo_y = max_y
+    hi_y = min_y
+  end
+
+  out = Array[I32].new()
+  bm = map.blockmap
+  if bm.cols <= 0 or bm.rows <= 0 or bm.blocks.len == 0
+    li: Usize = 0
+    while li < map.linedefs.len
+      ld = map.linedefs[li]
+      if bbox_overlaps(lo_x, lo_y, hi_x, hi_y, ld.bbox_left, ld.bbox_bottom, ld.bbox_right, ld.bbox_top)
+        out.push(li.to_i32)
+      end
+      li += 1
+    end
+    return out
+  end
+
+  bm_max_x = bm.origin_x.to_i64 + (bm.cols.to_i64 << 23)
+  bm_max_y = bm.origin_y.to_i64 + (bm.rows.to_i64 << 23)
+  touches_outer_edge = lo_x.to_i64 <= bm.origin_x.to_i64 or hi_x.to_i64 >= bm_max_x or lo_y.to_i64 <= bm.origin_y.to_i64 or hi_y.to_i64 >= bm_max_y
+
+  bx0 = ((lo_x.to_i64 - bm.origin_x.to_i64) >> 23).to_i32
+  bx1 = ((hi_x.to_i64 - bm.origin_x.to_i64) >> 23).to_i32
+  by0 = ((lo_y.to_i64 - bm.origin_y.to_i64) >> 23).to_i32
+  by1 = ((hi_y.to_i64 - bm.origin_y.to_i64) >> 23).to_i32
+
+  if bx1 >= 0 and by1 >= 0 and bx0 < bm.cols and by0 < bm.rows
+    if bx0 < 0 bx0 = 0 end
+    if by0 < 0 by0 = 0 end
+    if bx1 >= bm.cols bx1 = bm.cols - 1 end
+    if by1 >= bm.rows by1 = bm.rows - 1 end
+
+    by = by0
+    while by <= by1
+      bx = bx0
+      while bx <= bx1
+        cell_idx = (by * bm.cols + bx).to_usize
+        if cell_idx < bm.blocks.len
+          cell = bm.blocks[cell_idx]
+          ci: Usize = 0
+          while ci < cell.len
+            li = cell[ci]
+            if li >= 0 and li.to_usize < map.linedefs.len
+              ld = map.linedefs[li.to_usize]
+              if bbox_overlaps(lo_x, lo_y, hi_x, hi_y, ld.bbox_left, ld.bbox_bottom, ld.bbox_right, ld.bbox_top)
+                if !array_contains_i32(out, li)
+                  out.push(li)
+                end
+              end
+            end
+            ci += 1
+          end
+        end
+        bx += 1
+      end
+      by += 1
+    end
+  end
+
+  # Guard against WAD BLOCKMAP lumps that omit linedefs on exact outer grid edges
+  if touches_outer_edge
+    li: Usize = 0
+    while li < map.linedefs.len
+      ld = map.linedefs[li]
+      if bbox_overlaps(lo_x, lo_y, hi_x, hi_y, ld.bbox_left, ld.bbox_bottom, ld.bbox_right, ld.bbox_top)
+        if !array_contains_i32(out, li.to_i32)
+          out.push(li.to_i32)
+        end
+      end
+      li += 1
+    end
+  end
+  out
+end
+
+def blocked_move_result(
+  x: fx.Fixed,
+  y: fx.Fixed,
+  floor_z: fx.Fixed,
+  ceil_z: fx.Fixed,
+  dropoff_z: fx.Fixed,
+  hit_linedef: I32
+) -> MoveResult
+  MoveResult {
+    ok: false,
+    new_x: x,
+    new_y: y,
+    floor_z: floor_z,
+    ceil_z: ceil_z,
+    dropoff_z: dropoff_z,
+    hit_linedef: hit_linedef,
+    crossed_specials: Array[I32].new()
+  }
+end
+
+def try_move_circle(
+  map: mapmod.MapData,
+  x: fx.Fixed,
+  y: fx.Fixed,
+  z: fx.Fixed,
+  radius: fx.Fixed,
+  height: fx.Fixed,
+  nx: fx.Fixed,
+  ny: fx.Fixed,
+  is_monster: Bool
+) -> MoveResult
+  cur_sec = map.sector_at(x, y)
+  dest_sec = map.sector_at(nx, ny)
+  base_sec = dest_sec
+  if base_sec < 0 or base_sec.to_usize >= map.sectors.len
+    base_sec = cur_sec
+  end
+
+  floor_z: fx.Fixed = 0
+  ceil_z: fx.Fixed = fx.fixed_from_i32(128)
+  dropoff_z: fx.Fixed = 0
+  if base_sec >= 0 and base_sec.to_usize < map.sectors.len
+    sec = map.sectors[base_sec.to_usize]
+    floor_z = sec.floor_h
+    ceil_z = sec.ceil_h
+    dropoff_z = sec.floor_h
+  end
+
+  cur_floor = floor_z
+  cur_ceil = ceil_z
+  if cur_sec >= 0 and cur_sec.to_usize < map.sectors.len
+    cs = map.sectors[cur_sec.to_usize]
+    cur_floor = cs.floor_h
+    cur_ceil = cs.ceil_h
+  end
+
+  q_min_x = x
+  q_max_x = nx
+  if nx < x
+    q_min_x = nx
+    q_max_x = x
+  end
+  q_min_y = y
+  q_max_y = ny
+  if ny < y
+    q_min_y = ny
+    q_max_y = y
+  end
+
+  cand = blockmap_collect_linedefs(
+    map,
+    q_min_x - radius,
+    q_min_y - radius,
+    q_max_x + radius,
+    q_max_y + radius
+  )
+
+  x_f = fx.fixed_to_f64(x)
+  y_f = fx.fixed_to_f64(y)
+  nx_f = fx.fixed_to_f64(nx)
+  ny_f = fx.fixed_to_f64(ny)
+  r_f = fx.fixed_to_f64(radius) - 0.01
+  if r_f < 0.01
+    r_f = 0.01
+  end
+  r_sq = r_f * r_f
+
+  crossed = Array[I32].new()
+  ci: Usize = 0
+  while ci < cand.len
+    li = cand[ci]
+    ld = map.linedefs[li.to_usize]
+    va = map.vertices[ld.v1.to_usize]
+    vb = map.vertices[ld.v2.to_usize]
+    x1_f = fx.fixed_to_f64(va.x)
+    y1_f = fx.fixed_to_f64(va.y)
+    x2_f = fx.fixed_to_f64(vb.x)
+    y2_f = fx.fixed_to_f64(vb.y)
+
+    d_sq = point_to_seg_dist_sq(nx_f, ny_f, x1_f, y1_f, x2_f, y2_f)
+    cross_t = seg_intersect_t(x_f, y_f, nx_f, ny_f, x1_f, y1_f, x2_f, y2_f)
+
+    if d_sq < r_sq or cross_t >= 0.0
+      is_twosided = ld.left_sidedef >= 0 and ld.front_sector >= 0 and ld.back_sector >= 0 and (ld.flags & mapmod.ml_twosided) != 0
+      if !is_twosided
+        return blocked_move_result(x, y, cur_floor, cur_ceil, cur_floor, li)
+      end
+      if (ld.flags & mapmod.ml_blocking) != 0
+        return blocked_move_result(x, y, cur_floor, cur_ceil, cur_floor, li)
+      end
+      if is_monster and (ld.flags & mapmod.ml_blockmonsters) != 0
+        return blocked_move_result(x, y, cur_floor, cur_ceil, cur_floor, li)
+      end
+
+      fs = map.sectors[ld.front_sector.to_usize]
+      bs = map.sectors[ld.back_sector.to_usize]
+      open_top = fs.ceil_h
+      if bs.ceil_h < open_top open_top = bs.ceil_h end
+      open_bot = fs.floor_h
+      if bs.floor_h > open_bot open_bot = bs.floor_h end
+      low_floor = fs.floor_h
+      if bs.floor_h < low_floor low_floor = bs.floor_h end
+
+      if open_top - open_bot < height
+        return blocked_move_result(x, y, cur_floor, cur_ceil, cur_floor, li)
+      end
+      if open_top - z < height
+        return blocked_move_result(x, y, cur_floor, cur_ceil, cur_floor, li)
+      end
+      if open_bot - z > max_step_height
+        return blocked_move_result(x, y, cur_floor, cur_ceil, cur_floor, li)
+      end
+
+      if open_bot > floor_z floor_z = open_bot end
+      if open_top < ceil_z ceil_z = open_top end
+      if low_floor < dropoff_z dropoff_z = low_floor end
+
+      if cross_t >= 0.0 and ld.special != 0
+        if !array_contains_i32(crossed, li)
+          crossed.push(li)
+        end
+      end
+    end
+    ci += 1
+  end
+
+  if ceil_z - floor_z < height or ceil_z - z < height or floor_z - z > max_step_height
+    return blocked_move_result(x, y, cur_floor, cur_ceil, cur_floor, -1)
+  end
+  if is_monster and (floor_z - dropoff_z) > max_step_height
+    return blocked_move_result(x, y, cur_floor, cur_ceil, cur_floor, -1)
+  end
+
+  MoveResult {
+    ok: true,
+    new_x: nx,
+    new_y: ny,
+    floor_z: floor_z,
+    ceil_z: ceil_z,
+    dropoff_z: dropoff_z,
+    hit_linedef: -1,
+    crossed_specials: crossed
+  }
+end
+
+def slide_move(
+  map: mapmod.MapData,
+  x: fx.Fixed,
+  y: fx.Fixed,
+  z: fx.Fixed,
+  radius: fx.Fixed,
+  height: fx.Fixed,
+  dx: fx.Fixed,
+  dy: fx.Fixed
+) -> MoveResult
+  first = try_move_circle(map, x, y, z, radius, height, x + dx, y + dy, false)
+  if first.ok
+    return first
+  end
+
+  # Project movement vector along blocking linedef tangent for smooth diagonal sliding
+  if first.hit_linedef >= 0 and first.hit_linedef.to_usize < map.linedefs.len
+    ld = map.linedefs[first.hit_linedef.to_usize]
+    lx = fx.fixed_to_f64(ld.dx)
+    ly = fx.fixed_to_f64(ld.dy)
+    llen = math.sqrt_f64(lx * lx + ly * ly)
+    if llen > 0.0001
+      ux = lx / llen
+      uy = ly / llen
+      dx_f = fx.fixed_to_f64(dx)
+      dy_f = fx.fixed_to_f64(dy)
+      dot = dx_f * ux + dy_f * uy
+      sdx = fx.fixed_from_f64(ux * dot)
+      sdy = fx.fixed_from_f64(uy * dot)
+      if sdx != 0 or sdy != 0
+        proj = try_move_circle(map, x, y, z, radius, height, x + sdx, y + sdy, false)
+        if proj.ok
+          return proj
+        end
+      end
+    end
+  end
+
+  # Axis-aligned fallback tries larger component first
+  ax = fx.fixed_abs(dx)
+  ay = fx.fixed_abs(dy)
+  if ax >= ay
+    if dx != 0
+      rx = try_move_circle(map, x, y, z, radius, height, x + dx, y, false)
+      if rx.ok
+        return rx
+      end
+    end
+    if dy != 0
+      ry = try_move_circle(map, x, y, z, radius, height, x, y + dy, false)
+      if ry.ok
+        return ry
+      end
+    end
+  else
+    if dy != 0
+      ry = try_move_circle(map, x, y, z, radius, height, x, y + dy, false)
+      if ry.ok
+        return ry
+      end
+    end
+    if dx != 0
+      rx = try_move_circle(map, x, y, z, radius, height, x + dx, y, false)
+      if rx.ok
+        return rx
+      end
+    end
+  end
+
+  first
+end
+
+def check_line_of_sight(
+  map: mapmod.MapData,
+  x1: fx.Fixed,
+  y1: fx.Fixed,
+  z1: fx.Fixed,
+  x2: fx.Fixed,
+  y2: fx.Fixed,
+  z2: fx.Fixed
+) -> Bool
+  sec1 = map.sector_at(x1, y1)
+  sec2 = map.sector_at(x2, y2)
+  if sec1 >= 0 and sec2 >= 0 and map.is_rejected(sec1, sec2)
+    return false
+  end
+
+  cand = blockmap_collect_linedefs(map, x1, y1, x2, y2)
+  x1_f = fx.fixed_to_f64(x1)
+  y1_f = fx.fixed_to_f64(y1)
+  x2_f = fx.fixed_to_f64(x2)
+  y2_f = fx.fixed_to_f64(y2)
+  z1_f = fx.fixed_to_f64(z1)
+  z2_f = fx.fixed_to_f64(z2)
+
+  ci: Usize = 0
+  while ci < cand.len
+    li = cand[ci]
+    ld = map.linedefs[li.to_usize]
+    va = map.vertices[ld.v1.to_usize]
+    vb = map.vertices[ld.v2.to_usize]
+    t = seg_intersect_t(
+      x1_f, y1_f, x2_f, y2_f,
+      fx.fixed_to_f64(va.x), fx.fixed_to_f64(va.y),
+      fx.fixed_to_f64(vb.x), fx.fixed_to_f64(vb.y)
+    )
+    if t > 0.0001 and t < 0.9999
+      is_twosided = ld.left_sidedef >= 0 and ld.front_sector >= 0 and ld.back_sector >= 0 and (ld.flags & mapmod.ml_twosided) != 0
+      if !is_twosided
+        return false
+      end
+      fs = map.sectors[ld.front_sector.to_usize]
+      bs = map.sectors[ld.back_sector.to_usize]
+      open_top = fs.ceil_h
+      if bs.ceil_h < open_top open_top = bs.ceil_h end
+      open_bot = fs.floor_h
+      if bs.floor_h > open_bot open_bot = bs.floor_h end
+      if open_top <= open_bot
+        return false
+      end
+      ray_z = z1_f + (z2_f - z1_f) * t
+      if ray_z <= fx.fixed_to_f64(open_bot) or ray_z >= fx.fixed_to_f64(open_top)
+        return false
+      end
+    end
+    ci += 1
+  end
+  true
+end
+
+def cast_hitscan_walls(
+  map: mapmod.MapData,
+  x: fx.Fixed,
+  y: fx.Fixed,
+  z: fx.Fixed,
+  angle: fx.Bam,
+  pitch_slope: fx.Fixed,
+  max_dist: fx.Fixed
+) -> HitscanResult
+  rad = angle_to_radians(angle)
+  dir_x = math.cos_f64(rad)
+  dir_y = math.sin_f64(rad)
+  dist_f = fx.fixed_to_f64(max_dist)
+  if dist_f <= 0.0
+    dist_f = 1.0
+  end
+  slope_f = fx.fixed_to_f64(pitch_slope)
+
+  x1_f = fx.fixed_to_f64(x)
+  y1_f = fx.fixed_to_f64(y)
+  z1_f = fx.fixed_to_f64(z)
+  x2_f = x1_f + dir_x * dist_f
+  y2_f = y1_f + dir_y * dist_f
+
+  x2 = fx.fixed_from_f64(x2_f)
+  y2 = fx.fixed_from_f64(y2_f)
+  cand = blockmap_collect_linedefs(map, x, y, x2, y2)
+
+  best_t: F64 = 2.0
+  best_ld: I32 = -1
+  ci: Usize = 0
+  while ci < cand.len
+    li = cand[ci]
+    ld = map.linedefs[li.to_usize]
+    va = map.vertices[ld.v1.to_usize]
+    vb = map.vertices[ld.v2.to_usize]
+    t = seg_intersect_t(
+      x1_f, y1_f, x2_f, y2_f,
+      fx.fixed_to_f64(va.x), fx.fixed_to_f64(va.y),
+      fx.fixed_to_f64(vb.x), fx.fixed_to_f64(vb.y)
+    )
+    if t > 0.0001 and t < best_t
+      is_twosided = ld.left_sidedef >= 0 and ld.front_sector >= 0 and ld.back_sector >= 0 and (ld.flags & mapmod.ml_twosided) != 0
+      blocks_ray = !is_twosided
+      if is_twosided
+        fs = map.sectors[ld.front_sector.to_usize]
+        bs = map.sectors[ld.back_sector.to_usize]
+        open_top = fs.ceil_h
+        if bs.ceil_h < open_top open_top = bs.ceil_h end
+        open_bot = fs.floor_h
+        if bs.floor_h > open_bot open_bot = bs.floor_h end
+        ray_z = z1_f + slope_f * (dist_f * t)
+        if open_top <= open_bot or ray_z <= fx.fixed_to_f64(open_bot) or ray_z >= fx.fixed_to_f64(open_top)
+          blocks_ray = true
+        end
+      end
+      if blocks_ray
+        best_t = t
+        best_ld = li
+      end
+    end
+    ci += 1
+  end
+
+  if best_ld >= 0
+    hit_d = dist_f * best_t
+    return HitscanResult {
+      hit: true,
+      hit_actor: -1,
+      hit_linedef: best_ld,
+      hit_x: fx.fixed_from_f64(x1_f + dir_x * hit_d),
+      hit_y: fx.fixed_from_f64(y1_f + dir_y * hit_d),
+      hit_z: fx.fixed_from_f64(z1_f + slope_f * hit_d),
+      dist: fx.fixed_from_f64(hit_d)
+    }
+  end
+
+  HitscanResult {
+    hit: false,
+    hit_actor: -1,
+    hit_linedef: -1,
+    hit_x: x2,
+    hit_y: y2,
+    hit_z: fx.fixed_from_f64(z1_f + slope_f * dist_f),
+    dist: max_dist
+  }
+end
+
+def find_usable_linedef(
+  map: mapmod.MapData,
+  x: fx.Fixed,
+  y: fx.Fixed,
+  angle: fx.Bam,
+  reach: fx.Fixed
+) -> I32
+  rad = angle_to_radians(angle)
+  dir_x = math.cos_f64(rad)
+  dir_y = math.sin_f64(rad)
+  reach_f = fx.fixed_to_f64(reach)
+  if reach_f <= 0.0
+    return -1
+  end
+  x1_f = fx.fixed_to_f64(x)
+  y1_f = fx.fixed_to_f64(y)
+  x2_f = x1_f + dir_x * reach_f
+  y2_f = y1_f + dir_y * reach_f
+
+  cand = blockmap_collect_linedefs(map, x, y, fx.fixed_from_f64(x2_f), fx.fixed_from_f64(y2_f))
+
+  best_spec_t: F64 = 2.0
+  best_spec_ld: I32 = -1
+  best_block_t: F64 = 2.0
+
+  ci: Usize = 0
+  while ci < cand.len
+    li = cand[ci]
+    ld = map.linedefs[li.to_usize]
+    va = map.vertices[ld.v1.to_usize]
+    vb = map.vertices[ld.v2.to_usize]
+    t = seg_intersect_t(
+      x1_f, y1_f, x2_f, y2_f,
+      fx.fixed_to_f64(va.x), fx.fixed_to_f64(va.y),
+      fx.fixed_to_f64(vb.x), fx.fixed_to_f64(vb.y)
+    )
+    if t > 0.0001 and t <= 1.0
+      if ld.special != 0
+        if t < best_spec_t
+          best_spec_t = t
+          best_spec_ld = li
+        end
+      else
+        is_twosided = ld.left_sidedef >= 0 and ld.front_sector >= 0 and ld.back_sector >= 0 and (ld.flags & mapmod.ml_twosided) != 0
+        blocks = !is_twosided
+        if is_twosided
+          fs = map.sectors[ld.front_sector.to_usize]
+          bs = map.sectors[ld.back_sector.to_usize]
+          open_top = fs.ceil_h
+          if bs.ceil_h < open_top open_top = bs.ceil_h end
+          open_bot = fs.floor_h
+          if bs.floor_h > open_bot open_bot = bs.floor_h end
+          if open_top <= open_bot
+            blocks = true
+          end
+        end
+        if blocks and t < best_block_t
+          best_block_t = t
+        end
+      end
+    end
+    ci += 1
+  end
+
+  if best_spec_ld >= 0 and best_spec_t <= best_block_t
+    return best_spec_ld
+  end
+  -1
+end

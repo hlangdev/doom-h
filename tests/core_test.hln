@@ -1,0 +1,512 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Core unit tests for redoubt: runtime utilities, 16.16 fixed-point/BAM math,
+# IWAD/PWAD resource parsing, procedural demo IWAD, and binary map/BSP loading.
+
+import "std/result" as res
+import "std/test" as test
+import "osmium/hal_clock" as oclk
+import "osmium/hal_mem" as omem
+import "osmium/png_codec" as opng
+import "osmium/job_system" as ojobs
+import "fixed" as fx
+import "wad" as wad
+import "map" as mapmod
+import "demo_wad" as dw
+
+struct ParallelSumCtx
+  arr: Ptr[U32]
+end
+
+@[nogc]
+def parallel_fill_cb(user: Ptr[Void]?, beg: U32, end_i: U32) -> Void
+  if user == nil return end
+  ctx = bitcast[Ptr[ParallelSumCtx]](user)
+  i = beg
+  while i < end_i
+    ctx.arr[i.to_usize] = (i * 3) + 1
+    i += 1
+  end
+end
+
+def test_osmium_clock_and_mem() -> Void
+  t0 = oclk.osmium_clock_now_seconds()
+  ns0 = oclk.osmium_clock_now_ns()
+  test.assert(t0 >= 0.0, "monotonic clock seconds non-negative")
+  test.assert(ns0 >= 0, "monotonic clock ns non-negative")
+
+  arena = omem.OsmiumArena.zero()
+  test.assert_eq_i64(omem.osmium_arena_init(&arena, 4096).to_i64, 1, "arena init ok")
+  p1 = omem.osmium_arena_alloc(&arena, 100, 64)
+  p2 = omem.osmium_arena_alloc(&arena, 200, 64)
+  test.assert(p1 != nil and p2 != nil, "arena allocations succeed")
+  test.assert_eq_u64(bitcast[Usize](p2).to_u64 & 63, 0, "arena 64-byte alignment")
+  test.assert(arena.high_water >= 300, "arena tracks high water mark")
+  omem.osmium_arena_reset(&arena)
+  test.assert_eq_u64(arena.offset.to_u64, 0, "arena reset zeroes offset")
+  too_big = omem.osmium_arena_alloc(&arena, 8192, 8)
+  test.assert(too_big == nil, "arena rejects overflow alloc")
+  omem.osmium_arena_destroy(&arena)
+
+  pool = omem.OsmiumPool.zero()
+  test.assert_eq_i64(omem.osmium_pool_init(&pool, 24, 4).to_i64, 1, "pool init ok")
+  s0 = omem.osmium_pool_alloc(&pool)
+  s1 = omem.osmium_pool_alloc(&pool)
+  s2 = omem.osmium_pool_alloc(&pool)
+  s3 = omem.osmium_pool_alloc(&pool)
+  s4 = omem.osmium_pool_alloc(&pool)
+  test.assert(s0 != nil and s1 != nil and s2 != nil and s3 != nil, "pool allocates all 4 slots")
+  test.assert(s4 == nil, "pool returns nil when exhausted")
+  omem.osmium_pool_free(&pool, s1)
+  s5 = omem.osmium_pool_alloc(&pool)
+  test.assert(s5 != nil, "pool reuses freed slot")
+  omem.osmium_pool_destroy(&pool)
+end
+
+def test_osmium_png_codec() -> Void
+  # 4x2 ARGB8888 test image
+  argb = StaticArray[U32, 8].zero()
+  argb[0] = 0xFFFF0000 # Red
+  argb[1] = 0xFF00FF00 # Green
+  argb[2] = 0xFF0000FF # Blue
+  argb[3] = 0xFFFFFFFF # White
+  argb[4] = 0xFF123456
+  argb[5] = 0xFFABCDEF
+  argb[6] = 0x80204060
+  argb[7] = 0xFF000000
+
+  png_buf: Ptr[U8]? = nil
+  png_len: Usize = 0
+  ok_enc = opng.osmium_h_png_encode_argb8888(4, 2, &argb[0], &png_buf, &png_len)
+  test.assert_eq_i64(ok_enc.to_i64, 1, "png encode argb8888 succeeds")
+  test.assert(png_buf != nil and png_len > 40, "png output non-empty")
+
+  if png_buf != nil
+    pb: Ptr[U8] = png_buf
+    # Verify 8-byte PNG signature
+    test.assert_eq_i64(pb[0].to_i64, 0x89, "png sig 0")
+    test.assert_eq_i64(pb[1].to_i64, 0x50, "png sig P")
+    test.assert_eq_i64(pb[2].to_i64, 0x4E, "png sig N")
+    test.assert_eq_i64(pb[3].to_i64, 0x47, "png sig G")
+    # Verify IHDR chunk tag at offset 12..15
+    test.assert_eq_i64(pb[12].to_i64, 73, "IHDR I")
+    test.assert_eq_i64(pb[13].to_i64, 72, "IHDR H")
+    test.assert_eq_i64(pb[14].to_i64, 68, "IHDR D")
+    test.assert_eq_i64(pb[15].to_i64, 82, "IHDR R")
+    # Verify IHDR CRC32 matches bytes 12..28
+    crc_calc = opng.osmium_h_crc32(&pb[12], 17)
+    crc_stored = (pb[29].to_u32 << 24) | (pb[30].to_u32 << 16) | (pb[31].to_u32 << 8) | pb[32].to_u32
+    test.assert_eq_u64(crc_calc.to_u64, crc_stored.to_u64, "IHDR CRC32 matches")
+
+    # Round-trip decode
+    dw_out: U32 = 0
+    dh_out: U32 = 0
+    rgba_out: Ptr[U8]? = nil
+    ok_dec = opng.osmium_h_png_decode_rgba8(pb, png_len, &dw_out, &dh_out, &rgba_out)
+    test.assert_eq_i64(ok_dec.to_i64, 1, "png decode succeeds")
+    test.assert_eq_u64(dw_out.to_u64, 4, "decoded width 4")
+    test.assert_eq_u64(dh_out.to_u64, 2, "decoded height 2")
+    if rgba_out != nil
+      ro: Ptr[U8] = rgba_out
+      test.assert_eq_i64(ro[0].to_i64, 255, "px0 R")
+      test.assert_eq_i64(ro[1].to_i64, 0,   "px0 G")
+      test.assert_eq_i64(ro[2].to_i64, 0,   "px0 B")
+      test.assert_eq_i64(ro[3].to_i64, 255, "px0 A")
+      test.assert_eq_i64(ro[16].to_i64, 0x12, "px4 R")
+      test.assert_eq_i64(ro[17].to_i64, 0x34, "px4 G")
+      test.assert_eq_i64(ro[18].to_i64, 0x56, "px4 B")
+      test.assert_eq_i64(ro[27].to_i64, 0x80, "px6 A")
+      opng.osmium_h_png_free(rgba_out)
+    end
+    opng.osmium_h_png_free(png_buf)
+  end
+end
+
+def test_osmium_job_system() -> Void
+  js = ojobs.osmium_h_jobs_create(2)
+  test.assert(js != nil, "job system created")
+  test.assert_eq_u64(ojobs.osmium_h_jobs_worker_count(js).to_u64, 2, "worker count is 2")
+
+  data = StaticArray[U32, 128].zero()
+  ctx = ParallelSumCtx { arr: &data[0] }
+  ojobs.osmium_h_jobs_parallel_for(js, 128, 16, bitcast[Ptr[Void]?](&parallel_fill_cb), bitcast[Ptr[Void]?](&ctx))
+
+  all_ok = true
+  i: Usize = 0
+  while i < 128
+    if data[i] != (i.to_u32 * 3) + 1
+      all_ok = false
+    end
+    i += 1
+  end
+  test.assert(all_ok, "parallel_for filled all 128 entries accurately")
+
+  workers: U32 = 0
+  dispatched: U32 = 0
+  batches: U32 = 0
+  ojobs.osmium_h_jobs_get_stats(js, &workers, &dispatched, &batches)
+  test.assert_eq_u64(batches.to_u64, 1, "1 parallel batch recorded")
+  ojobs.osmium_h_jobs_destroy(js)
+end
+
+def test_fixed_math_and_trig() -> Void
+  test.assert_eq_i64(fx.fixed_from_i32(1).to_i64, fx.fracunit.to_i64, "1.0 == fracunit")
+  test.assert_eq_i64(fx.fixed_to_i32(fx.fixed_from_i32(-42)).to_i64, -42, "round-trip negative i32")
+
+  a = fx.fixed_from_f64(3.5)
+  b = fx.fixed_from_f64(-2.25)
+  prod = fx.fixed_mul(a, b)
+  test.assert_eq_i64(prod.to_i64, fx.fixed_from_f64(-7.875).to_i64, "3.5 * -2.25 == -7.875")
+
+  q = fx.fixed_div(fx.fixed_from_i32(15), fx.fixed_from_i32(4))
+  test.assert_eq_i64(q.to_i64, fx.fixed_from_f64(3.75).to_i64, "15 / 4 == 3.75")
+
+  # Division by zero saturation & overflow clamping
+  test.assert_eq_i64(fx.fixed_div(fx.fixed_from_i32(5), 0).to_i64, fx.fixed_max.to_i64, "pos div by 0 saturates MAX")
+  test.assert_eq_i64(fx.fixed_div(fx.fixed_from_i32(-5), 0).to_i64, fx.fixed_min.to_i64, "neg div by 0 saturates MIN")
+  test.assert_eq_i64(fx.fixed_div(fx.fixed_from_i32(20000), 1).to_i64, fx.fixed_max.to_i64, "huge div saturates MAX")
+  test.assert_eq_i64(fx.fixed_mul(fx.fixed_from_i32(30000), fx.fixed_from_i32(30000)).to_i64, fx.fixed_max.to_i64, "huge mul saturates MAX")
+  test.assert_eq_i64(fx.fixed_abs(fx.fixed_min).to_i64, fx.fixed_max.to_i64, "abs(fixed_min) saturates safely")
+
+  # Trig tables
+  trig = fx.FineTrigTables.new()
+  s0 = fx.fine_sin(trig, 0)
+  c0 = fx.fine_cos(trig, 0)
+  s90 = fx.fine_sin(trig, fx.ang90)
+  c90 = fx.fine_cos(trig, fx.ang90)
+  s180 = fx.fine_sin(trig, fx.ang180)
+  c180 = fx.fine_cos(trig, fx.ang180)
+  s270 = fx.fine_sin(trig, fx.ang270)
+
+  test.assert(fx.fixed_abs(s0) < 64, "sin(0) ~= 0")
+  test.assert(fx.fixed_abs(c0 - fx.fracunit) < 64, "cos(0) ~= 1")
+  test.assert(fx.fixed_abs(s90 - fx.fracunit) < 64, "sin(90) ~= 1")
+  test.assert(fx.fixed_abs(c90) < 64, "cos(90) ~= 0")
+  test.assert(fx.fixed_abs(s180) < 64, "sin(180) ~= 0")
+  test.assert(fx.fixed_abs(c180 + fx.fracunit) < 64, "cos(180) ~= -1")
+  test.assert(fx.fixed_abs(s270 + fx.fracunit) < 64, "sin(270) ~= -1")
+
+  # point_to_angle across all 4 quadrants and diagonals
+  test.assert_eq_u64(fx.point_to_angle(fx.fracunit, 0).to_u64, 0, "angle East == 0")
+  test.assert_eq_u64(fx.point_to_angle(fx.fracunit, fx.fracunit).to_u64, fx.ang45.to_u64, "angle NE == ang45")
+  test.assert_eq_u64(fx.point_to_angle(0, fx.fracunit).to_u64, fx.ang90.to_u64, "angle North == ang90")
+  test.assert_eq_u64(fx.point_to_angle(-fx.fracunit, 0).to_u64, fx.ang180.to_u64, "angle West == ang180")
+  test.assert_eq_u64(fx.point_to_angle(0, -fx.fracunit).to_u64, fx.ang270.to_u64, "angle South == ang270")
+  q3 = fx.point_to_angle(-fx.fracunit, -fx.fracunit)
+  test.assert(q3 > fx.ang180 and q3 < fx.ang270, "angle SW in (ang180, ang270)")
+
+  # approx_dist
+  d = fx.approx_dist(fx.fixed_from_i32(3), fx.fixed_from_i32(4))
+  test.assert(d >= fx.fixed_from_i32(5) and d <= fx.fixed_from_i32(6), "approx_dist(3,4) near 5")
+end
+
+def test_demo_wad_and_resources() -> Void
+  iwad_bytes = dw.build_demo_iwad()
+  test.assert(iwad_bytes.len > 30000, "demo IWAD has substantial size")
+
+  arch_res = wad.load_bytes(iwad_bytes)
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD failed to load: #{msg}")
+    return
+  when .ok(arch)
+    test.assert(arch.is_iwad, "archive marked as IWAD")
+    test.assert_eq_u64(arch.palettes.len.to_u64, 14, "14 PLAYPAL palettes loaded")
+    test.assert_eq_u64(arch.colormaps.len.to_u64, 34, "34 COLORMAP tables loaded")
+
+    # Verify PLAYPAL tinting: palette 4 should be redder than palette 0 for mid-gray index 16
+    c0 = arch.palette_color(0, 16)
+    c4 = arch.palette_color(4, 16)
+    r0 = (c0 >> 16) & 0xFF
+    r4 = (c4 >> 16) & 0xFF
+    test.assert(r4 > r0, "pain palette increases red channel")
+    test.assert_eq_u64((c0 >> 24).to_u64, 0xFF, "palette color has opaque alpha")
+
+    # Verify COLORMAP identity at 0 and blackout at 33
+    test.assert_eq_i64(arch.colormap_index(0, 45).to_i64, 45, "colormap 0 is identity")
+    test.assert_eq_i64(arch.colormap_index(33, 45).to_i64, 0, "colormap 33 is black")
+
+    # Verify composite textures built from PNAMES + TEXTURE1
+    t_brik = arch.find_texture("wallbrik")
+    t_sky = arch.find_texture("SKY1")
+    t_none = arch.find_texture("-")
+    test.assert(t_brik >= 0, "WALLBRIK found case-insensitively")
+    test.assert(t_sky >= 0, "SKY1 found")
+    test.assert_eq_i64(t_none.to_i64, -1, "dash texture resolves to -1")
+    sky_tex = arch.textures[t_sky.to_usize]
+    test.assert_eq_i64(sky_tex.width.to_i64, 256, "SKY1 width is 256")
+    test.assert_eq_i64(sky_tex.height.to_i64, 128, "SKY1 height is 128")
+
+    # Verify flats
+    f_tile = arch.find_flat("FLR_TILE")
+    f_sky = arch.find_flat("F_SKY1")
+    test.assert(f_tile >= 0 and f_sky >= 0, "demo flats loaded")
+    test.assert_eq_u64(arch.flats[f_tile.to_usize].pixels.len.to_u64, 4096, "flat is 64x64 bytes")
+
+    # Verify sprite lookup & patch decoding
+    pis_idx = arch.find_sprite_lump("PISGA0")
+    test.assert(pis_idx >= 0, "PISGA0 sprite found")
+    pat_res = arch.decode_patch(pis_idx)
+    match pat_res
+    when .err(emsg)
+      test.fail("PISGA0 decode failed: #{emsg}")
+    when .ok(pat)
+      test.assert_eq_i64(pat.width.to_i64, 48, "PISGA0 width 48")
+      test.assert_eq_i64(pat.height.to_i64, 56, "PISGA0 height 56")
+      test.assert(!wad.patch_is_opaque(pat, 0, 0), "PISGA0 corner is transparent")
+      test.assert(wad.patch_is_opaque(pat, 24, 30), "PISGA0 body is opaque")
+    end
+
+    # Verify palette index 255 / 247 is NEVER treated as transparent in Patch
+    px = Array[U8].new()
+    op = Array[U8].new()
+    px.push(255); op.push(1)
+    px.push(247); op.push(1)
+    px.push(0);   op.push(0)
+    px.push(42);  op.push(1)
+    enc = dw.encode_patch(2, 2, 0, 0, px, op)
+    dec_res = wad.decode_patch_bytes(enc.as_slice)
+    match dec_res
+    when .err(emsg)
+      test.fail("255/247 patch decode failed: #{emsg}")
+    when .ok(dp)
+      test.assert(wad.patch_is_opaque(dp, 0, 0), "index 255 stays opaque")
+      test.assert_eq_i64(wad.patch_pixel_at(dp, 0, 0).to_i64, 255, "index 255 value preserved")
+      test.assert(wad.patch_is_opaque(dp, 1, 0), "index 247 stays opaque")
+      test.assert_eq_i64(wad.patch_pixel_at(dp, 1, 0).to_i64, 247, "index 247 value preserved")
+      test.assert(!wad.patch_is_opaque(dp, 0, 1), "transparent pixel stays transparent")
+    end
+
+    # Verify DMX sound decoding & 16-byte pad stripping
+    sfx_idx = arch.find_lump("DSPISTOL")
+    test.assert(sfx_idx >= 0, "DSPISTOL lump found")
+    sfx_res = arch.decode_dmx_sound(sfx_idx)
+    match sfx_res
+    when .err(emsg)
+      test.fail("DSPISTOL decode failed: #{emsg}")
+    when .ok(sfx)
+      test.assert_eq_u64(sfx.sample_rate.to_u64, 11025, "DMX sample rate 11025")
+      test.assert_eq_u64(sfx.samples_u8.len.to_u64, 2200, "DMX 16-byte pads stripped cleanly")
+    end
+
+    # Verify PWAD override merges cleanly
+    pwad_lumps = Array[dw.LumpEntry].new()
+    override_flat = dw.make_solid_canvas(64, 64, 199)
+    pwad_lumps.push(dw.LumpEntry { name: "F_START",  data: Array[U8].new() })
+    pwad_lumps.push(dw.LumpEntry { name: "FLR_TILE", data: override_flat })
+    pwad_lumps.push(dw.LumpEntry { name: "F_END",    data: Array[U8].new() })
+    pwad_bytes = dw.assemble_wad("PWAD", pwad_lumps)
+    mres = arch.merge_pwad_bytes(pwad_bytes)
+    test.assert(res.is_ok(mres), "PWAD merge succeeds")
+    f_over = arch.find_flat("FLR_TILE")
+    test.assert_eq_i64(arch.flats[f_over.to_usize].pixels[0].to_i64, 199, "PWAD overrides flat FLR_TILE")
+  end
+end
+
+def test_corrupt_wad_rejection() -> Void
+  # 1. Truncated header
+  short_buf = Array[U8].new()
+  short_buf.push(73); short_buf.push(87)
+  r1 = wad.load_bytes(short_buf)
+  test.assert(res.is_err(r1), "rejects truncated WAD header")
+
+  # 2. Invalid magic
+  bad_magic = Array[U8].new()
+  i: I32 = 0
+  while i < 12
+    bad_magic.push(65)
+    i += 1
+  end
+  r2 = wad.load_bytes(bad_magic)
+  test.assert(res.is_err(r2), "rejects bad WAD magic")
+
+  # 3. Directory out of bounds
+  bad_dir = Array[U8].new()
+  bad_dir.push(73); bad_dir.push(87); bad_dir.push(65); bad_dir.push(68) # IWAD
+  dw.push_u32_le(bad_dir, 5)     # 5 lumps
+  dw.push_u32_le(bad_dir, 99999) # out of bounds dir offset
+  r3 = wad.load_bytes(bad_dir)
+  test.assert(res.is_err(r3), "rejects out-of-bounds WAD directory")
+
+  # 4. Invalid DMX format
+  bad_dmx = Array[U8].new()
+  dw.push_u16_le(bad_dmx, 9) # wrong format (expected 3)
+  dw.push_u16_le(bad_dmx, 11025)
+  dw.push_u32_le(bad_dmx, 4)
+  bad_dmx.push(128); bad_dmx.push(128); bad_dmx.push(128); bad_dmx.push(128)
+  r4 = wad.decode_dmx_bytes("BADSFX", bad_dmx.as_slice)
+  test.assert(res.is_err(r4), "rejects non-format-3 DMX lump")
+
+  # 5. Truncated patch header/column table
+  bad_pat = Array[U8].new()
+  dw.push_i16_le(bad_pat, 32)
+  dw.push_i16_le(bad_pat, 32)
+  dw.push_i16_le(bad_pat, 0)
+  dw.push_i16_le(bad_pat, 0)
+  r5 = wad.decode_patch_bytes(bad_pat.as_slice)
+  test.assert(res.is_err(r5), "rejects truncated patch column offset table")
+end
+
+def test_corrupt_map_and_fallback_blockmap() -> Void
+  # Build a minimal valid map with an empty BLOCKMAP to exercise fallback generation
+  iwad_bytes = dw.build_demo_iwad()
+  arch_res = wad.load_bytes(iwad_bytes)
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    # Override E1M1 with a PWAD that has an empty BLOCKMAP
+    e1 = arch.find_lump("E1M1")
+    pwad_lumps = Array[dw.LumpEntry].new()
+    names = Array[String].new()
+    names.push("E1M1")
+    names.push("THINGS")
+    names.push("LINEDEFS")
+    names.push("SIDEDEFS")
+    names.push("VERTEXES")
+    names.push("SEGS")
+    names.push("SSECTORS")
+    names.push("NODES")
+    names.push("SECTORS")
+    names.push("REJECT")
+    i: Usize = 0
+    while i < names.len
+      if i == 0
+        pwad_lumps.push(dw.LumpEntry { name: "E1M1", data: Array[U8].new() })
+      else
+        li = arch.find_lump_in_range(e1, 11, names[i])
+        sl = arch.lump_bytes(li)
+        copy = Array[U8].new()
+        k: Usize = 0
+        while k < sl.len
+          copy.push(sl[k])
+          k += 1
+        end
+        pwad_lumps.push(dw.LumpEntry { name: names[i], data: copy })
+      end
+      i += 1
+    end
+    pwad_lumps.push(dw.LumpEntry { name: "BLOCKMAP", data: Array[U8].new() })
+    mres_ok = arch.merge_pwad_bytes(dw.assemble_wad("PWAD", pwad_lumps))
+    test.assert(res.is_ok(mres_ok), "PWAD with empty BLOCKMAP merges cleanly")
+
+    m_fb = mapmod.load_map(arch, "E1M1")
+    match m_fb
+    when .err(emsg)
+      test.fail("fallback blockmap map load failed: #{emsg}")
+    when .ok(m)
+      test.assert(m.blockmap.cols > 0 and m.blockmap.rows > 0, "fallback blockmap built with valid grid")
+      total_refs: Usize = 0
+      bi: Usize = 0
+      while bi < m.blockmap.blocks.len
+        total_refs += m.blockmap.blocks[bi].len
+        bi += 1
+      end
+      test.assert(total_refs >= m.linedefs.len, "fallback blockmap indexes all linedefs")
+    end
+
+    # Corrupt sidedef referencing out-of-bounds sector 999
+    bad_sd = Array[U8].new()
+    dw.push_sidedef(bad_sd, 0, 0, "-", "-", "WALLTECH", 999)
+    bad_lumps = Array[dw.LumpEntry].new()
+    j: Usize = 0
+    while j < pwad_lumps.len
+      if pwad_lumps[j].name == "SIDEDEFS"
+        bad_lumps.push(dw.LumpEntry { name: "SIDEDEFS", data: bad_sd })
+      else
+        bad_lumps.push(pwad_lumps[j])
+      end
+      j += 1
+    end
+    _ = arch.merge_pwad_bytes(dw.assemble_wad("PWAD", bad_lumps))
+    bad_map = mapmod.load_map(arch, "E1M1")
+    test.assert(res.is_err(bad_map), "rejects map with out-of-bounds sidedef sector index")
+
+    # Cyclic BSP NODES must be rejected cleanly with Err (no infinite recursion)
+    cyc_nodes = Array[U8].new()
+    # Node 0: right_child = 0 (self-cycle!), left_child = 0x8000 (subsector 0)
+    dw.push_i16_le(cyc_nodes, 0); dw.push_i16_le(cyc_nodes, 0)
+    dw.push_i16_le(cyc_nodes, 1); dw.push_i16_le(cyc_nodes, 0)
+    dw.push_i16_le(cyc_nodes, 64); dw.push_i16_le(cyc_nodes, -64); dw.push_i16_le(cyc_nodes, -64); dw.push_i16_le(cyc_nodes, 64)
+    dw.push_i16_le(cyc_nodes, 64); dw.push_i16_le(cyc_nodes, -64); dw.push_i16_le(cyc_nodes, -64); dw.push_i16_le(cyc_nodes, 64)
+    dw.push_u16_le(cyc_nodes, 0)      # right child -> self (cycle!)
+    dw.push_u16_le(cyc_nodes, 0x8000) # left child -> subsector 0
+    cyc_lumps = Array[dw.LumpEntry].new()
+    j = 0
+    while j < pwad_lumps.len
+      if pwad_lumps[j].name == "NODES"
+        cyc_lumps.push(dw.LumpEntry { name: "NODES", data: cyc_nodes })
+      else
+        cyc_lumps.push(pwad_lumps[j])
+      end
+      j += 1
+    end
+    _ = arch.merge_pwad_bytes(dw.assemble_wad("PWAD", cyc_lumps))
+    cyc_map = mapmod.load_map(arch, "E1M1")
+    test.assert(res.is_err(cyc_map), "rejects cyclic BSP node graph cleanly")
+
+    # Fallback blockmap with 0 vertices must still have blocks.len == cols * rows
+    empty_bm = mapmod.build_fallback_blockmap(Array[mapmod.Vertex].new(), Array[mapmod.Linedef].new())
+    test.assert_eq_u64(empty_bm.blocks.len.to_u64, (empty_bm.cols * empty_bm.rows).to_u64, "empty fallback blockmap blocks matches cols*rows")
+  end
+end
+
+def test_demo_map_bsp_and_blockmap() -> Void
+  iwad_bytes = dw.build_demo_iwad()
+  arch_res = wad.load_bytes(iwad_bytes)
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 map load failed: #{emsg}")
+      return
+    when .ok(m)
+      test.assert_eq_str(m.name, "E1M1", "map name is E1M1")
+      test.assert_eq_u64(m.vertices.len.to_u64, 24, "24 vertices")
+      test.assert_eq_u64(m.sectors.len.to_u64, 6, "6 sectors")
+      test.assert_eq_u64(m.subsectors.len.to_u64, 6, "6 subsectors")
+      test.assert_eq_u64(m.nodes.len.to_u64, 5, "5 BSP nodes")
+      test.assert_eq_u64(m.linedefs.len.to_u64, 29, "29 linedefs")
+      test.assert_eq_u64(m.segs.len.to_u64, 34, "34 segs")
+      test.assert_eq_u64(m.things.len.to_u64, 9, "9 things")
+
+      # Check sky ceilings & sector heights
+      test.assert(!m.sectors[0].is_sky_ceil, "start room has solid ceiling")
+      test.assert(m.sectors[2].is_sky_ceil, "courtyard has F_SKY1 ceiling")
+      test.assert(m.sectors[3].is_sky_ceil, "step has F_SKY1 ceiling")
+      test.assert_eq_i64(fx.fixed_to_i32(m.sectors[3].floor_h).to_i64, 16, "walkable step is 16 units high")
+      test.assert_eq_i64(m.sectors[4].tag.to_i64, 1, "lift sector has tag 1")
+
+      # Check specials (door = 1, lift = 62, exit = 11)
+      test.assert_eq_i64(m.linedefs[3].special.to_i64, 1, "west door special == 1")
+      test.assert_eq_i64(m.linedefs[8].special.to_i64, 1, "east door special == 1")
+      test.assert_eq_i64(m.linedefs[16].special.to_i64, 62, "lift linedef special == 62")
+      test.assert_eq_i64(m.linedefs[16].tag.to_i64, 1, "lift linedef tag == 1")
+      test.assert_eq_i64(m.linedefs[26].special.to_i64, 11, "exit switch special == 11")
+
+      # Verify BSP traversal resolves every room to the exact right sector!
+      test.assert_eq_i64(m.sector_at(fx.fixed_from_i32(96),   fx.fixed_from_i32(0)).to_i64,   0, "player start in sector 0")
+      test.assert_eq_i64(m.sector_at(fx.fixed_from_i32(352),  fx.fixed_from_i32(0)).to_i64,   1, "door center in sector 1")
+      test.assert_eq_i64(m.sector_at(fx.fixed_from_i32(600),  fx.fixed_from_i32(0)).to_i64,   2, "courtyard in sector 2")
+      test.assert_eq_i64(m.sector_at(fx.fixed_from_i32(900),  fx.fixed_from_i32(0)).to_i64,   3, "step in sector 3")
+      test.assert_eq_i64(m.sector_at(fx.fixed_from_i32(1024), fx.fixed_from_i32(0)).to_i64,   4, "lift in sector 4")
+      test.assert_eq_i64(m.sector_at(fx.fixed_from_i32(1184), fx.fixed_from_i32(0)).to_i64,   5, "exit chamber in sector 5")
+
+      # Verify blockmap populated & reject table open
+      test.assert_eq_i64(m.blockmap.cols.to_i64, 10, "blockmap has 10 cols")
+      test.assert_eq_i64(m.blockmap.rows.to_i64, 4, "blockmap has 4 rows")
+      test.assert(m.blockmap.blocks[0].len > 0, "blockmap cell 0 contains linedefs")
+      test.assert(!m.is_rejected(0, 5), "reject table allows sector 0 <-> 5")
+
+      # Missing map returns clean error
+      missing = mapmod.load_map(arch, "MAP99")
+      test.assert(res.is_err(missing), "missing map returns Err")
+    end
+  end
+end

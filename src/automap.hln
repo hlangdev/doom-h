@@ -1,0 +1,365 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Vector automap overlay rendered directly onto an ARGB8888 framebuffer.
+
+import "fixed" as fx
+import "map" as mapmod
+
+const am_color_bg: U32 = 0xFF0E1218
+const am_color_grid: U32 = 0xFF1D2632
+const am_color_wall: U32 = 0xFFE83A3A
+const am_color_step: U32 = 0xFFC27A36
+const am_color_door: U32 = 0xFFEAD03A
+const am_color_secret: U32 = 0xFFDC52DC
+const am_color_portal: U32 = 0xFF566270
+const am_color_player_shaft: U32 = 0xFF42F56C
+const am_color_player_tip: U32 = 0xFFFFFFFF
+
+struct AutomapState
+  active: Bool
+  follow: Bool
+  zoom: F64
+  pan_x: F64
+  pan_y: F64
+  reveal_all: Bool
+end
+
+@[nogc]
+def default_automap_state() -> AutomapState
+  AutomapState {
+    active: false,
+    follow: true,
+    zoom: 1.0,
+    pan_x: 0.0,
+    pan_y: 0.0,
+    reveal_all: false
+  }
+end
+
+@[nogc]
+def am_outcode(x: F64, y: F64, max_x: F64, max_y: F64) -> I32
+  code: I32 = 0
+  if x < 0.0 code = code | 1 end
+  if x > max_x code = code | 2 end
+  if y < 0.0 code = code | 4 end
+  if y > max_y code = code | 8 end
+  code
+end
+
+@[nogc]
+def am_put_pixel(fb: Ptr[U32], w: I32, h: I32, x: I32, y: I32, color: U32) -> Void
+  if x >= 0 and y >= 0 and x < w and y < h
+    fb[(y.to_usize * w.to_usize) + x.to_usize] = color
+  end
+end
+
+@[nogc]
+def draw_line_clipped(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  x0_in: I32,
+  y0_in: I32,
+  x1_in: I32,
+  y1_in: I32,
+  color: U32
+) -> Void
+  if w <= 0 or h <= 0
+    return
+  end
+  max_x = (w - 1).to_f64
+  max_y = (h - 1).to_f64
+  x0 = x0_in.to_f64
+  y0 = y0_in.to_f64
+  x1 = x1_in.to_f64
+  y1 = y1_in.to_f64
+
+  c0 = am_outcode(x0, y0, max_x, max_y)
+  c1 = am_outcode(x1, y1, max_x, max_y)
+  accept = false
+
+  guard: I32 = 0
+  while guard < 16
+    if (c0 | c1) == 0
+      accept = true
+      break
+    end
+    if (c0 & c1) != 0
+      break
+    end
+    cout = c0
+    if cout == 0 cout = c1 end
+    nx: F64 = 0.0
+    ny: F64 = 0.0
+    dx = x1 - x0
+    dy = y1 - y0
+    if (cout & 8) != 0
+      if dy != 0.0 nx = x0 + dx * (max_y - y0) / dy else nx = x0 end
+      ny = max_y
+    elsif (cout & 4) != 0
+      if dy != 0.0 nx = x0 + dx * (0.0 - y0) / dy else nx = x0 end
+      ny = 0.0
+    elsif (cout & 2) != 0
+      if dx != 0.0 ny = y0 + dy * (max_x - x0) / dx else ny = y0 end
+      nx = max_x
+    else
+      if dx != 0.0 ny = y0 + dy * (0.0 - x0) / dx else ny = y0 end
+      nx = 0.0
+    end
+    if cout == c0
+      x0 = nx
+      y0 = ny
+      c0 = am_outcode(x0, y0, max_x, max_y)
+    else
+      x1 = nx
+      y1 = ny
+      c1 = am_outcode(x1, y1, max_x, max_y)
+    end
+    guard += 1
+  end
+
+  if !accept
+    return
+  end
+
+  ix0 = (x0 + 0.5).to_i32
+  iy0 = (y0 + 0.5).to_i32
+  ix1 = (x1 + 0.5).to_i32
+  iy1 = (y1 + 0.5).to_i32
+  if ix0 < 0 ix0 = 0 end
+  if iy0 < 0 iy0 = 0 end
+  if ix0 >= w ix0 = w - 1 end
+  if iy0 >= h iy0 = h - 1 end
+  if ix1 < 0 ix1 = 0 end
+  if iy1 < 0 iy1 = 0 end
+  if ix1 >= w ix1 = w - 1 end
+  if iy1 >= h iy1 = h - 1 end
+
+  adx = ix1 - ix0
+  sx: I32 = 1
+  if adx < 0
+    adx = -adx
+    sx = -1
+  end
+  ady = iy1 - iy0
+  sy: I32 = 1
+  if ady < 0
+    ady = -ady
+    sy = -1
+  end
+
+  err = adx - ady
+  cx = ix0
+  cy = iy0
+  while true
+    fb[(cy.to_usize * w.to_usize) + cx.to_usize] = color
+    if cx == ix1 and cy == iy1
+      break
+    end
+    e2 = err * 2
+    if e2 > -ady
+      err -= ady
+      cx += sx
+    end
+    if e2 < adx
+      err += adx
+      cy += sy
+    end
+  end
+end
+
+@[nogc]
+def am_draw_thick_line(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  x0: I32,
+  y0: I32,
+  x1: I32,
+  y1: I32,
+  thickness: I32,
+  color: U32
+) -> Void
+  draw_line_clipped(fb, w, h, x0, y0, x1, y1, color)
+  if thickness <= 1
+    return
+  end
+  dx = x1 - x0
+  if dx < 0 dx = -dx end
+  dy = y1 - y0
+  if dy < 0 dy = -dy end
+  off: I32 = 1
+  while off < thickness
+    if dx >= dy
+      draw_line_clipped(fb, w, h, x0, y0 + off, x1, y1 + off, color)
+    else
+      draw_line_clipped(fb, w, h, x0 + off, y0, x1 + off, y1, color)
+    end
+    off += 1
+  end
+end
+
+@[nogc]
+def render_automap_opts(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  map: mapmod.MapData,
+  trig: fx.FineTrigTables,
+  player_x: fx.Fixed,
+  player_y: fx.Fixed,
+  player_angle: fx.Bam,
+  state: AutomapState,
+  show_grid: Bool
+) -> Void
+  if w <= 0 or h <= 0
+    return
+  end
+
+  # Clear automap canvas
+  total = w.to_usize * h.to_usize
+  i: Usize = 0
+  while i < total
+    fb[i] = am_color_bg
+    i += 1
+  end
+
+  zoom = state.zoom
+  if zoom < 0.1 zoom = 0.1 end
+  if zoom > 16.0 zoom = 16.0 end
+  scale = (h.to_f64 / 768.0) * zoom
+  if scale < 0.05 scale = 0.05 end
+
+  px_world = fx.fixed_to_f64(player_x)
+  py_world = fx.fixed_to_f64(player_y)
+  cx = px_world
+  cy = py_world
+  if !state.follow
+    cx = state.pan_x
+    cy = state.pan_y
+  end
+
+  half_w = w.to_f64 * 0.5
+  half_h = h.to_f64 * 0.5
+
+  thickness: I32 = 1
+  if h >= 1080 thickness = 2 end
+  if h >= 2160 thickness = 3 end
+
+  # Optional 128-unit world grid
+  if show_grid
+    half_world_x = half_w / scale
+    half_world_y = half_h / scale
+    min_gx = ((cx - half_world_x) / 128.0).to_i32 - 1
+    max_gx = ((cx + half_world_x) / 128.0).to_i32 + 1
+    min_gy = ((cy - half_world_y) / 128.0).to_i32 - 1
+    max_gy = ((cy + half_world_y) / 128.0).to_i32 + 1
+
+    gx = min_gx
+    while gx <= max_gx
+      wx = (gx * 128).to_f64
+      sx = (half_w + (wx - cx) * scale).to_i32
+      if sx >= 0 and sx < w
+        draw_line_clipped(fb, w, h, sx, 0, sx, h - 1, am_color_grid)
+      end
+      gx += 1
+    end
+
+    gy = min_gy
+    while gy <= max_gy
+      wy = (gy * 128).to_f64
+      sy = (half_h - (wy - cy) * scale).to_i32
+      if sy >= 0 and sy < h
+        draw_line_clipped(fb, w, h, 0, sy, w - 1, sy, am_color_grid)
+      end
+      gy += 1
+    end
+  end
+
+  # Draw linedefs color-coded by wall/portal/door/step/secret classification
+  li: Usize = 0
+  while li < map.linedefs.len
+    ld = map.linedefs[li]
+    if (ld.flags & mapmod.ml_dontdraw) != 0 and !state.reveal_all
+      li += 1
+      next
+    end
+
+    is_secret = (ld.flags & mapmod.ml_secret) != 0
+    color: U32 = 0
+    if ld.left_sidedef < 0
+      color = am_color_wall
+    elsif is_secret
+      if state.reveal_all
+        color = am_color_secret
+      else
+        color = am_color_wall
+      end
+    elsif ld.front_sector >= 0 and ld.back_sector >= 0
+      fs = map.sectors[ld.front_sector.to_usize]
+      bs = map.sectors[ld.back_sector.to_usize]
+      if fs.ceil_h != bs.ceil_h
+        color = am_color_door
+      elsif fs.floor_h != bs.floor_h
+        color = am_color_step
+      elsif state.reveal_all
+        color = am_color_portal
+      end
+    elsif state.reveal_all
+      color = am_color_portal
+    end
+
+    if color != 0
+      va = map.vertices[ld.v1.to_usize]
+      vb = map.vertices[ld.v2.to_usize]
+      sx0 = (half_w + (fx.fixed_to_f64(va.x) - cx) * scale).to_i32
+      sy0 = (half_h - (fx.fixed_to_f64(va.y) - cy) * scale).to_i32
+      sx1 = (half_w + (fx.fixed_to_f64(vb.x) - cx) * scale).to_i32
+      sy1 = (half_h - (fx.fixed_to_f64(vb.y) - cy) * scale).to_i32
+      am_draw_thick_line(fb, w, h, sx0, sy0, sx1, sy1, thickness, color)
+    end
+    li += 1
+  end
+
+  # Draw player heading arrow
+  cos_a = fx.fixed_to_f64(fx.fine_cos(trig, player_angle))
+  sin_a = fx.fixed_to_f64(fx.fine_sin(trig, player_angle))
+  right_x = sin_a
+  right_y = -cos_a
+
+  psx = half_w + (px_world - cx) * scale
+  psy = half_h - (py_world - cy) * scale
+  arrow_len = 16.0 * scale
+  if arrow_len < 8.0 arrow_len = 8.0 end
+  if arrow_len > 64.0 arrow_len = 64.0 end
+  wing = arrow_len * 0.45
+
+  tip_x = (psx + cos_a * arrow_len).to_i32
+  tip_y = (psy - sin_a * arrow_len).to_i32
+  tail_x = (psx - cos_a * arrow_len * 0.75).to_i32
+  tail_y = (psy + sin_a * arrow_len * 0.75).to_i32
+  lw_x = (psx + cos_a * (arrow_len * 0.25) - right_x * wing).to_i32
+  lw_y = (psy - sin_a * (arrow_len * 0.25) + right_y * wing).to_i32
+  rw_x = (psx + cos_a * (arrow_len * 0.25) + right_x * wing).to_i32
+  rw_y = (psy - sin_a * (arrow_len * 0.25) - right_y * wing).to_i32
+
+  am_draw_thick_line(fb, w, h, tail_x, tail_y, tip_x, tip_y, thickness, am_color_player_shaft)
+  am_draw_thick_line(fb, w, h, tip_x, tip_y, lw_x, lw_y, thickness, am_color_player_tip)
+  am_draw_thick_line(fb, w, h, tip_x, tip_y, rw_x, rw_y, thickness, am_color_player_tip)
+end
+
+@[nogc]
+def render_automap(
+  fb: Ptr[U32],
+  w: I32,
+  h: I32,
+  map: mapmod.MapData,
+  trig: fx.FineTrigTables,
+  player_x: fx.Fixed,
+  player_y: fx.Fixed,
+  player_angle: fx.Bam,
+  state: AutomapState
+) -> Void
+  render_automap_opts(fb, w, h, map, trig, player_x, player_y, player_angle, state, true)
+end

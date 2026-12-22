@@ -1,0 +1,282 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Shared renderer types, resolution presets, camera, sprite, HUD, and frame stats.
+
+import "fixed" as fx
+
+const min_render_width: I32 = 160
+const max_render_width: I32 = 3840
+const min_render_height: I32 = 100
+const max_render_height: I32 = 2160
+
+const hud_mode_classic: I32 = 0
+const hud_mode_compact: I32 = 1
+const hud_mode_none: I32 = 2
+
+enum ResolutionPreset
+  r320x200
+  r640x400
+  r720p
+  r1080p
+  r1440p
+  r2160p
+end
+
+struct RenderDims
+  width: I32
+  height: I32
+end
+
+@[nogc]
+def clamp_render_dimensions(w: I32, h: I32) -> RenderDims
+  cw = w
+  ch = h
+  if cw < min_render_width cw = min_render_width end
+  if cw > max_render_width cw = max_render_width end
+  if ch < min_render_height ch = min_render_height end
+  if ch > max_render_height ch = max_render_height end
+  RenderDims { width: cw, height: ch }
+end
+
+@[nogc]
+def preset_dimensions(p: ResolutionPreset) -> RenderDims
+  match p
+  when .r320x200
+    return RenderDims { width: 320, height: 200 }
+  when .r640x400
+    return RenderDims { width: 640, height: 400 }
+  when .r720p
+    return RenderDims { width: 1280, height: 720 }
+  when .r1080p
+    return RenderDims { width: 1920, height: 1080 }
+  when .r1440p
+    return RenderDims { width: 2560, height: 1440 }
+  when .r2160p
+    return RenderDims { width: 3840, height: 2160 }
+  end
+end
+
+@[nogc]
+def rt_ascii_lower(b: U8) -> U8
+  if b >= 65 and b <= 90
+    return b + 32
+  end
+  b
+end
+
+@[nogc]
+def rt_is_space(b: U8) -> Bool
+  b == 32 or b == 9 or b == 10 or b == 13
+end
+
+def rt_normalize_lower(s: String) -> String
+  if s.len == 0
+    return ""
+  end
+  start: Usize = 0
+  while start < s.len and rt_is_space(s[start])
+    start += 1
+  end
+  stop: Usize = s.len
+  while stop > start and rt_is_space(s[stop - 1])
+    stop -= 1
+  end
+  out = Array[U8].new()
+  i = start
+  while i < stop
+    out.push(rt_ascii_lower(s[i]))
+    i += 1
+  end
+  out.as_slice.to_string
+end
+
+def rt_parse_pos_i32(s: String, start: Usize, stop: Usize) -> I32
+  if start >= stop
+    return -1
+  end
+  acc: I64 = 0
+  i = start
+  while i < stop
+    ch = s[i]
+    if ch < 48 or ch > 57
+      return -1
+    end
+    acc = acc * 10 + (ch - 48).to_i64
+    if acc > 100000
+      return -1
+    end
+    i += 1
+  end
+  if acc <= 0
+    return -1
+  end
+  acc.to_i32
+end
+
+def parse_resolution_preset(s: String) -> RenderDims?
+  norm = rt_normalize_lower(s)
+  if norm.len == 0
+    return nil
+  end
+  if norm == "320x200" or norm == "classic" or norm == "dos"
+    return preset_dimensions(ResolutionPreset.r320x200)
+  end
+  if norm == "640x400"
+    return preset_dimensions(ResolutionPreset.r640x400)
+  end
+  if norm == "720p" or norm == "hd"
+    return preset_dimensions(ResolutionPreset.r720p)
+  end
+  if norm == "1080p" or norm == "fhd"
+    return preset_dimensions(ResolutionPreset.r1080p)
+  end
+  if norm == "1440p" or norm == "qhd" or norm == "2k"
+    return preset_dimensions(ResolutionPreset.r1440p)
+  end
+  if norm == "2160p" or norm == "4k" or norm == "uhd"
+    return preset_dimensions(ResolutionPreset.r2160p)
+  end
+
+  sep: I64 = -1
+  i: Usize = 0
+  while i < norm.len
+    if norm[i] == 120
+      if sep >= 0
+        return nil
+      end
+      sep = i.to_i64
+    end
+    i += 1
+  end
+  if sep <= 0 or (sep + 1).to_usize >= norm.len
+    return nil
+  end
+  w = rt_parse_pos_i32(norm, 0, sep.to_usize)
+  h = rt_parse_pos_i32(norm, (sep + 1).to_usize, norm.len)
+  if w <= 0 or h <= 0
+    return nil
+  end
+  clamp_render_dimensions(w, h)
+end
+
+struct CameraView
+  x: fx.Fixed
+  y: fx.Fixed
+  z: fx.Fixed
+  angle: fx.Bam
+  pitch_px: I32
+  extra_light: I32
+  palette_idx: I32
+  fixed_colormap: I32
+end
+
+@[nogc]
+def default_camera_view(x: fx.Fixed, y: fx.Fixed, z: fx.Fixed, angle: fx.Bam) -> CameraView
+  CameraView {
+    x: x,
+    y: y,
+    z: z,
+    angle: angle,
+    pitch_px: 0,
+    extra_light: 0,
+    palette_idx: 0,
+    fixed_colormap: -1
+  }
+end
+
+struct SpriteRenderItem
+  x: fx.Fixed
+  y: fx.Fixed
+  z: fx.Fixed
+  lump_idx: I32
+  flip_x: Bool
+  light_level: I32
+  scale_pct: I32
+end
+
+@[nogc]
+def make_sprite_item(
+  x: fx.Fixed,
+  y: fx.Fixed,
+  z: fx.Fixed,
+  lump_idx: I32,
+  light_level: I32
+) -> SpriteRenderItem
+  SpriteRenderItem {
+    x: x,
+    y: y,
+    z: z,
+    lump_idx: lump_idx,
+    flip_x: false,
+    light_level: light_level,
+    scale_pct: 100
+  }
+end
+
+struct HudView
+  health: I32
+  armor: I32
+  ammo: I32
+  max_ammo: I32
+  weapon_lump: I32
+  flash_lump: I32
+  weapon_bob_x: I32
+  weapon_bob_y: I32
+  has_blue_key: Bool
+  has_yellow_key: Bool
+  has_red_key: Bool
+  hud_mode: I32
+  message: String
+  fps: I32
+  show_perf: Bool
+  frame_ms_x10: I32
+  boss_active: Bool
+  boss_hp: I32
+  boss_max_hp: I32
+  boss_name: String
+end
+
+def default_hud_view() -> HudView
+  HudView {
+    health: 100,
+    armor: 0,
+    ammo: 50,
+    max_ammo: 200,
+    weapon_lump: -1,
+    flash_lump: -1,
+    weapon_bob_x: 0,
+    weapon_bob_y: 0,
+    has_blue_key: false,
+    has_yellow_key: false,
+    has_red_key: false,
+    hud_mode: hud_mode_classic,
+    message: "",
+    fps: 0,
+    show_perf: false,
+    frame_ms_x10: 0,
+    boss_active: false,
+    boss_hp: 0,
+    boss_max_hp: 0,
+    boss_name: ""
+  }
+end
+
+struct RenderStats
+  subsectors_visited: I32
+  segs_drawn: I32
+  visplanes_drawn: I32
+  sprites_drawn: I32
+  columns_filled: I32
+end
+
+@[nogc]
+def zero_render_stats() -> RenderStats
+  RenderStats {
+    subsectors_visited: 0,
+    segs_drawn: 0,
+    visplanes_drawn: 0,
+    sprites_drawn: 0,
+    columns_filled: 0
+  }
+end

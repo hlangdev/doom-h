@@ -1,0 +1,666 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Tests for procedural BSP level generation, boss campaign
+# progression, boss-locked exits, floor carryover, and 1080p Boss HP Bar rendering.
+
+import "std/fs" as fs
+import "std/result" as res
+import "std/test" as test
+import "fixed" as fx
+import "wad" as wad
+import "map" as mapmod
+import "demo_wad" as dw
+import "physics" as phys
+import "world" as wld
+import "procgen" as pg
+import "render_types" as rt
+import "render" as rnd
+
+def str_contains(hay: String, needle: String) -> Bool
+  if needle.len == 0 return true end
+  if needle.len > hay.len return false end
+  limit = hay.len - needle.len
+  i: Usize = 0
+  while i <= limit
+    ok = true
+    j: Usize = 0
+    while j < needle.len
+      if hay[i + j] != needle[j]
+        ok = false
+        break
+      end
+      j += 1
+    end
+    if ok return true end
+    i += 1
+  end
+  false
+end
+
+def verify_bsp_acyclic_and_valid(m: mapmod.MapData) -> Bool
+  if m.vertices.len == 0 or m.sectors.len == 0 or m.sidedefs.len == 0 or m.linedefs.len == 0
+    return false
+  end
+  if m.segs.len == 0 or m.subsectors.len == 0
+    return false
+  end
+
+  # Verify every seg has valid vertex/linedef/sidedef/sector references
+  sgi: Usize = 0
+  while sgi < m.segs.len
+    sg = m.segs[sgi]
+    if sg.v1 < 0 or sg.v1.to_usize >= m.vertices.len return false end
+    if sg.v2 < 0 or sg.v2.to_usize >= m.vertices.len return false end
+    if sg.linedef < 0 or sg.linedef.to_usize >= m.linedefs.len return false end
+    if sg.sidedef < 0 or sg.sidedef.to_usize >= m.sidedefs.len return false end
+    if sg.front_sector < 0 or sg.front_sector.to_usize >= m.sectors.len return false end
+    sgi += 1
+  end
+
+  # Verify every subsector has valid seg range and sector
+  ssi: Usize = 0
+  while ssi < m.subsectors.len
+    ss = m.subsectors[ssi]
+    if ss.seg_count < 4 return false end
+    if ss.first_seg < 0 or (ss.first_seg + ss.seg_count).to_usize > m.segs.len return false end
+    if ss.sector < 0 or ss.sector.to_usize >= m.sectors.len return false end
+    ssi += 1
+  end
+
+  # Verify NODES bounds and 3-color DFS acyclicity
+  ncount = m.nodes.len
+  if ncount > 0
+    ni: Usize = 0
+    while ni < ncount
+      nd = m.nodes[ni]
+      if (nd.right_child & mapmod.nf_subsector) != 0
+        if (nd.right_child & 0x7FFF).to_usize >= m.subsectors.len return false end
+      elsif nd.right_child.to_usize >= ncount
+        return false
+      end
+      if (nd.left_child & mapmod.nf_subsector) != 0
+        if (nd.left_child & 0x7FFF).to_usize >= m.subsectors.len return false end
+      elsif nd.left_child.to_usize >= ncount
+        return false
+      end
+      ni += 1
+    end
+
+    color = Array[U8].new()
+    ci: Usize = 0
+    while ci < ncount
+      color.push(0)
+      ci += 1
+    end
+    stack_node = Array[Usize].new()
+    stack_step = Array[U8].new()
+    root_start: Usize = 0
+    while root_start < ncount
+      if color[root_start] == 0
+        stack_node.push(root_start)
+        stack_step.push(0)
+        color[root_start] = 1
+        while stack_node.len > 0
+          top_i = stack_node.len - 1
+          cur_n = stack_node[top_i]
+          st = stack_step[top_i]
+          if st == 0
+            stack_step[top_i] = 1
+            rc = m.nodes[cur_n].right_child
+            if (rc & mapmod.nf_subsector) == 0
+              ru = rc.to_usize
+              if color[ru] == 1 return false end
+              if color[ru] == 0
+                color[ru] = 1
+                stack_node.push(ru)
+                stack_step.push(0)
+              end
+            end
+          elsif st == 1
+            stack_step[top_i] = 2
+            lc = m.nodes[cur_n].left_child
+            if (lc & mapmod.nf_subsector) == 0
+              lu = lc.to_usize
+              if color[lu] == 1 return false end
+              if color[lu] == 0
+                color[lu] = 1
+                stack_node.push(lu)
+                stack_step.push(0)
+              end
+            end
+          else
+            color[cur_n] = 2
+            _ = stack_node.pop()
+            _ = stack_step.pop()
+          end
+        end
+      end
+      root_start += 1
+    end
+  end
+  true
+end
+
+def find_exit_linedef_idx(m: mapmod.MapData) -> I32
+  li: Usize = 0
+  while li < m.linedefs.len
+    if m.linedefs[li].special == 11
+      return li.to_i32
+    end
+    li += 1
+  end
+  -1
+end
+
+def find_boss_actor_idx(world: wld.WorldState) -> I32
+  i: Usize = 0
+  while i < world.actors.len
+    if world.actors[i].is_boss
+      return i.to_i32
+    end
+    i += 1
+  end
+  -1
+end
+
+def count_unique_colors_sampled(r: rnd.SoftwareRenderer, step_x: I32, step_y: I32) -> I32
+  seen = Array[U32].new()
+  y: I32 = 0
+  while y < r.height
+    x: I32 = 0
+    while x < r.width
+      c = r.pixel_argb(x, y) & 0x00FFFFFF
+      found = false
+      i: Usize = 0
+      while i < seen.len
+        if seen[i] == c
+          found = true
+          break
+        end
+        i += 1
+      end
+      if !found
+        seen.push(c)
+        if seen.len >= 64
+          return seen.len.to_i32
+        end
+      end
+      x += step_x
+    end
+    y += step_y
+  end
+  seen.len.to_i32
+end
+
+def count_boss_bar_crimson_pixels(r: rnd.SoftwareRenderer) -> I32
+  cnt: I32 = 0
+  y_lo = r.height / 30
+  y_hi = r.height / 5
+  x_lo = r.width / 4
+  x_hi = (r.width * 3) / 4
+  y = y_lo
+  while y < y_hi
+    x = x_lo
+    while x < x_hi
+      c = r.pixel_argb(x, y)
+      cr = ((c >> 16) & 0xFF).to_i32
+      cg = ((c >> 8) & 0xFF).to_i32
+      cb = (c & 0xFF).to_i32
+      if cr >= 180 and cg <= 90 and cb <= 100
+        cnt += 1
+      end
+      x += 2
+    end
+    y += 1
+  end
+  cnt
+end
+
+def verify_generated_floor(arch: wad.WadArchive, seed: U64, floor_num: I32) -> Void
+  res_pg = pg.generate_procedural_map(arch, seed, floor_num)
+  m = res_pg.map
+  test.assert_eq_str(m.name, "PROC#{floor_num}", "procedural map name matches floor")
+  test.assert_eq_i64(res_pg.floor_num.to_i64, floor_num.to_i64, "floor_num matches")
+  test.assert_eq_u64(res_pg.seed, seed, "seed matches")
+  test.assert(res_pg.room_count >= 7, "generated at least spawn + 5 rooms + boss arena")
+  test.assert(m.nodes.len > 0, "procedural map builds BSP NODES")
+  test.assert(verify_bsp_acyclic_and_valid(m), "BSP graph is acyclic and all geometry bounds valid")
+
+  # Verify exit switch exists and is present in BLOCKMAP
+  exit_ld_idx = find_exit_linedef_idx(m)
+  test.assert(exit_ld_idx >= 0, "Boss Arena has east-wall exit switch (special=11)")
+  exit_ld = m.linedefs[exit_ld_idx.to_usize]
+  bm_hits = phys.blockmap_collect_linedefs(
+    m,
+    exit_ld.bbox_left - fx.fixed_from_i32(32),
+    exit_ld.bbox_bottom - fx.fixed_from_i32(8),
+    exit_ld.bbox_right + fx.fixed_from_i32(8),
+    exit_ld.bbox_top + fx.fixed_from_i32(8)
+  )
+  found_in_bm = false
+  bi: Usize = 0
+  while bi < bm_hits.len
+    if bm_hits[bi] == exit_ld_idx
+      found_in_bm = true
+      break
+    end
+    bi += 1
+  end
+  test.assert(found_in_bm, "exit switch linedef is indexed cleanly in BLOCKMAP")
+
+  # Spawn WorldState and check player + boss invariants
+  world = wld.from_map(m, 3)
+  test.assert_eq_i64(m.sector_at(world.player.x, world.player.y).to_i64, 0, "player spawns inside Sector 0")
+  test.assert(world.has_live_boss(), "procedural floor spawns a live boss")
+  test.assert_eq_str(world.active_boss_name(), res_pg.boss_name, "live boss name matches ProcGenResult")
+  test.assert_eq_i64(world.boss_max_hp().to_i64, res_pg.boss_hp.to_i64, "live boss max HP matches ProcGenResult")
+  test.assert_eq_i64(world.boss_hp().to_i64, res_pg.boss_hp.to_i64, "live boss starts at full HP")
+
+  # Verify boss spawned inside the Boss Arena (same sector as exit switch)
+  bidx = find_boss_actor_idx(world)
+  test.assert(bidx >= 0, "boss actor exists")
+  ba = world.actors[bidx.to_usize]
+  test.assert_eq_i64(m.sector_at(ba.x, ba.y).to_i64, exit_ld.front_sector.to_i64, "boss spawns inside Boss Arena sector")
+end
+
+def test_procgen_bsp_geometry_and_scaling_demo() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    seeds: StaticArray[U64, 6] = [1, 42, 1337, 99999, 0xDEADBEEF, 0x123456789ABCDEF0]
+    floors: StaticArray[I32, 4] = [1, 2, 3, 5]
+
+    si: Usize = 0
+    while si < 6
+      fi: Usize = 0
+      while fi < 4
+        verify_generated_floor(arch, seeds[si], floors[fi])
+        fi += 1
+      end
+      si += 1
+    end
+
+    # Verify exact boss tier / name / HP scaling across Floors 1, 2, 3, 5
+    f1 = pg.generate_procedural_map(arch, 42, 1)
+    f2 = pg.generate_procedural_map(arch, 42, 2)
+    f3 = pg.generate_procedural_map(arch, 42, 3)
+    f5 = pg.generate_procedural_map(arch, 42, 5)
+    test.assert_eq_str(f1.boss_name, "DREAD WARDEN", "Floor 1 boss is DREAD WARDEN")
+    test.assert_eq_i64(f1.boss_hp.to_i64, 550, "Floor 1 boss HP == 550")
+    test.assert_eq_str(f2.boss_name, "IRON WARLORD", "Floor 2 boss is IRON WARLORD")
+    test.assert_eq_i64(f2.boss_hp.to_i64, 850, "Floor 2 boss HP == 850")
+    test.assert_eq_str(f3.boss_name, "CYBER ARCHON", "Floor 3 boss is CYBER ARCHON")
+    test.assert_eq_i64(f3.boss_hp.to_i64, 1150, "Floor 3 boss HP == 1150")
+    test.assert_eq_str(f5.boss_name, "VOID OVERLORD", "Floor 5 boss is VOID OVERLORD")
+    test.assert_eq_i64(f5.boss_hp.to_i64, 1700, "Floor 5 boss HP == 1700")
+
+    # Determinism check
+    f1_dup = pg.generate_procedural_map(arch, 42, 1)
+    test.assert_eq_i64(f1.map.vertices.len.to_i64, f1_dup.map.vertices.len.to_i64, "deterministic vertex count")
+    test.assert_eq_i64(f1.map.sectors.len.to_i64, f1_dup.map.sectors.len.to_i64, "deterministic sector count")
+    test.assert_eq_i64(f1.map.nodes.len.to_i64, f1_dup.map.nodes.len.to_i64, "deterministic BSP node count")
+  end
+end
+
+def test_procgen_freedoom1_compatibility() -> Void
+  wad_path = ".local-wads/freedoom1.wad"
+  if !fs.exists(wad_path)
+    return
+  end
+  arch_res = wad.load_iwad(wad_path)
+  match arch_res
+  when .err(msg)
+    test.fail("freedoom1.wad load failed: #{msg}")
+    return
+  when .ok(arch)
+    seeds: StaticArray[U64, 6] = [7, 42, 2026, 77777, 0xCAFEBABE, 0x0F0E0D0C0B0A0908]
+    floors: StaticArray[I32, 4] = [1, 2, 3, 5]
+    si: Usize = 0
+    while si < 6
+      fi: Usize = 0
+      while fi < 4
+        verify_generated_floor(arch, seeds[si], floors[fi])
+        fi += 1
+      end
+      si += 1
+    end
+
+    # Verify Freedoom textures and flats resolve cleanly on every sector/wall
+    f1 = pg.generate_procedural_map(arch, 2026, 1)
+    sec_i: Usize = 0
+    while sec_i < f1.map.sectors.len
+      test.assert(f1.map.sectors[sec_i].floor_flat >= 0, "Freedoom sector floor flat resolved")
+      sec_i += 1
+    end
+  end
+end
+
+def test_boss_locked_exit_combat_and_escalation() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    # 1. Floor 1 boss-locked exit & defeat unlock
+    res1 = pg.generate_procedural_map(arch, 1337, 1)
+    world = wld.from_map(res1.map, 3)
+    exit_idx = find_exit_linedef_idx(res1.map)
+    test.assert(exit_idx >= 0, "exit switch found")
+    exit_ld = res1.map.linedefs[exit_idx.to_usize]
+
+    # Position player directly in front of the East-wall exit switch facing East
+    p = world.player
+    p.x = exit_ld.bbox_left - fx.fixed_from_i32(32)
+    p.y = 0
+    p.z = 0
+    p.angle = 0
+    world.player = p
+
+    use_cmd = wld.empty_input_cmd()
+    use_cmd.use_pressed = true
+    world.step_tic(use_cmd)
+
+    test.assert(!world.player.exited_level, "exit switch blocked while boss is alive")
+    test.assert(str_contains(world.player.status_message, "BOSS"), "blocked exit message mentions BOSS")
+    test.assert(world.boss_is_engaged(), "attempting exit wakes and engages the boss")
+
+    # Verify snapshot round-trip preserves boss identity
+    snap = world.save_snapshot_bytes()
+    lres = world.load_snapshot_bytes(snap.as_slice)
+    test.assert(res.is_ok(lres), "boss fight snapshot round-trip succeeds")
+    test.assert(world.has_live_boss(), "restored snapshot keeps live boss")
+    test.assert_eq_str(world.active_boss_name(), "DREAD WARDEN", "restored snapshot preserves boss name")
+
+    # Kill the boss and verify unlock message
+    bidx = find_boss_actor_idx(world)
+    test.assert(bidx >= 0, "boss actor present")
+    world.damage_actor(bidx.to_usize, 600, 0)
+    test.assert(!world.has_live_boss(), "boss is dead after lethal damage")
+    test.assert_eq_i64(world.boss_hp().to_i64, 0, "dead boss HP reads 0")
+    test.assert(str_contains(world.player.status_message, "DEFEATED"), "boss death shows DEFEATED message")
+
+    # Press use on exit switch again -> level exits cleanly
+    p2 = world.player
+    p2.x = exit_ld.bbox_left - fx.fixed_from_i32(32)
+    p2.y = 0
+    p2.angle = 0
+    world.player = p2
+    world.step_tic(use_cmd)
+    test.assert(world.player.exited_level, "exit switch succeeds once boss is defeated")
+
+    # 2. Verify Tier 2 boss fires explosive rockets and Tier 3 boss fires 3-way volley
+    res2 = pg.generate_procedural_map(arch, 42, 2)
+    w2 = wld.from_map(res2.map, 3)
+    b2_idx = find_boss_actor_idx(w2)
+    test.assert(b2_idx >= 0, "Floor 2 boss spawned")
+    b2 = w2.actors[b2_idx.to_usize]
+    p_f2 = w2.player
+    p_f2.x = b2.x - fx.fixed_from_i32(220)
+    p_f2.y = b2.y
+    w2.player = p_f2
+    b2.state = wld.ActorState.attack
+    b2.target_id = 0
+    b2.state_tics = 1
+    w2.actors[b2_idx.to_usize] = b2
+    w2.step_tic(wld.empty_input_cmd())
+    test.assert(w2.projectiles.len >= 1, "Floor 2 IRON WARLORD spawns attack projectile")
+    test.assert(w2.projectiles[0].is_rocket, "Floor 2 boss projectile is an explosive rocket")
+    test.assert_eq_i64(w2.projectiles[0].damage.to_i64, 24, "Floor 2 boss rocket damage == 24")
+
+    res3 = pg.generate_procedural_map(arch, 42, 3)
+    w3 = wld.from_map(res3.map, 3)
+    b3_idx = find_boss_actor_idx(w3)
+    test.assert(b3_idx >= 0, "Floor 3 boss spawned")
+    b3 = w3.actors[b3_idx.to_usize]
+    p_f3 = w3.player
+    p_f3.x = b3.x - fx.fixed_from_i32(220)
+    p_f3.y = b3.y
+    w3.player = p_f3
+    b3.state = wld.ActorState.attack
+    b3.target_id = 0
+    b3.state_tics = 1
+    w3.actors[b3_idx.to_usize] = b3
+    w3.step_tic(wld.empty_input_cmd())
+    test.assert(w3.projectiles.len >= 3, "Floor 3 CYBER ARCHON fires 3-way spread volley")
+  end
+end
+
+def test_procedural_floor_carryover() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    f1 = pg.generate_procedural_map(arch, 777, 1)
+    f2 = pg.generate_procedural_map(arch, 777, 2)
+    w1 = wld.from_map(f1.map, 3)
+    w2 = wld.from_map(f2.map, 3)
+
+    # Simulate end of Floor 1 with upgraded gear and low HP (35)
+    p1 = w1.player
+    p1.owned_weapons[3] = true
+    p1.owned_weapons[4] = true
+    p1.owned_weapons[5] = true
+    p1.active_weapon = wld.WeaponKind.shotgun
+    p1.ammo_bullets = 140
+    p1.ammo_shells = 28
+    p1.ammo_rockets = 11
+    p1.ammo_cells = 80
+    p1.armor = 75
+    p1.armor_type = 1
+    p1.health = 35
+    p1.has_blue_key = true
+    p1.kills = 14
+    p1.items = 5
+    p1.exited_level = true
+    w1.player = p1
+
+    w2.apply_player_carryover(w1.player)
+
+    test.assert(w2.player.owned_weapons[3], "carryover preserves shotgun")
+    test.assert(w2.player.owned_weapons[4], "carryover preserves chaingun")
+    test.assert(w2.player.owned_weapons[5], "carryover preserves rocket launcher")
+    test.assert(w2.player.active_weapon == wld.WeaponKind.shotgun, "carryover preserves active weapon")
+    test.assert_eq_i64(w2.player.ammo_bullets.to_i64, 140, "carryover preserves bullets")
+    test.assert_eq_i64(w2.player.ammo_shells.to_i64, 28, "carryover preserves shells")
+    test.assert_eq_i64(w2.player.ammo_rockets.to_i64, 11, "carryover preserves rockets")
+    test.assert_eq_i64(w2.player.ammo_cells.to_i64, 80, "carryover preserves cells")
+    test.assert_eq_i64(w2.player.armor.to_i64, 75, "carryover preserves armor")
+    test.assert_eq_i64(w2.player.armor_type.to_i64, 1, "carryover preserves armor_type")
+    test.assert_eq_i64(w2.player.health.to_i64, 60, "carryover restores low HP to at least 60")
+    test.assert(!w2.player.has_blue_key, "carryover resets keys for new floor")
+    test.assert_eq_i64(w2.player.kills.to_i64, 0, "carryover resets per-floor kill counter")
+    test.assert(!w2.player.exited_level, "carryover resets exited_level flag")
+
+    # Verify high HP (> 60) is preserved as-is
+    p_hi = w1.player
+    p_hi.health = 92
+    w2.apply_player_carryover(p_hi)
+    test.assert_eq_i64(w2.player.health.to_i64, 92, "carryover preserves health above 60")
+  end
+end
+
+def test_procgen_headless_1080p_render_and_boss_hud() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    res1 = pg.generate_procedural_map(arch, 42, 1)
+    world = wld.from_map(res1.map, 3)
+    trig = fx.FineTrigTables.new()
+
+    r = rnd.SoftwareRenderer.new(1920, 1080)
+
+    # 1. Render Procedural Floor 1 Spawn Bay at 1920x1080
+    cam_spawn = rt.default_camera_view(world.player.x, world.player.y, world.player.view_z, world.player.angle)
+    sprites = Array[rt.SpriteRenderItem].new()
+    ai: Usize = 0
+    while ai < world.actors.len
+      a = world.actors[ai]
+      slump = wld.resolve_actor_sprite_lump(a, arch)
+      if slump >= 0
+        sprites.push(rt.make_sprite_item(a.x, a.y, a.z, slump, 192))
+      end
+      ai += 1
+    end
+    hud_spawn = rt.default_hud_view()
+    hud_spawn.weapon_lump = arch.find_sprite_lump("PISGA0")
+    st_spawn = r.render_frame(arch, res1.map, trig, cam_spawn, sprites, hud_spawn)
+    test.assert(st_spawn.subsectors_visited >= 1, "1080p spawn render visits subsectors")
+    test.assert(st_spawn.segs_drawn >= 1, "1080p spawn render draws segs")
+    test.assert(st_spawn.visplanes_drawn >= 1, "1080p spawn render draws visplanes")
+    test.assert(count_unique_colors_sampled(r, 24, 24) >= 8, "1080p spawn frame has >= 8 unique RGB colors")
+
+    # 2. Render Boss Arena facing the Boss with Boss HP Bar active at 1920x1080
+    bidx = find_boss_actor_idx(world)
+    test.assert(bidx >= 0, "boss actor present for arena render")
+    ba = world.actors[bidx.to_usize]
+    cam_boss = rt.default_camera_view(ba.x - fx.fixed_from_i32(180), ba.y, ba.z + phys.eye_height, 0)
+    hud_boss = rt.default_hud_view()
+    hud_boss.weapon_lump = arch.find_sprite_lump("SHTGA0")
+    hud_boss.boss_active = true
+    hud_boss.boss_hp = 420
+    hud_boss.boss_max_hp = res1.boss_hp
+    hud_boss.boss_name = res1.boss_name
+
+    st_boss = r.render_frame(arch, res1.map, trig, cam_boss, sprites, hud_boss)
+    test.assert(st_boss.subsectors_visited >= 1, "1080p boss arena visits subsectors")
+    test.assert(st_boss.segs_drawn >= 1, "1080p boss arena draws segs")
+    test.assert(st_boss.sprites_drawn >= 1, "1080p boss arena draws boss/arena sprites")
+    test.assert(count_unique_colors_sampled(r, 24, 24) >= 8, "1080p boss arena has >= 8 unique RGB colors")
+
+    crimson_1080 = count_boss_bar_crimson_pixels(r)
+    test.assert(crimson_1080 > 500, "1080p Boss HP Bar draws vivid crimson fill pixels")
+
+    # 3. Verify Boss HP Bar scales cleanly at 320x200 and 3840x2160
+    test.assert(r.resize(320, 200), "resize to 320x200 succeeds")
+    _ = r.render_frame(arch, res1.map, trig, cam_boss, sprites, hud_boss)
+    test.assert(count_boss_bar_crimson_pixels(r) > 40, "320x200 Boss HP Bar draws crimson fill pixels")
+
+    test.assert(r.resize(3840, 2160), "resize to 4K succeeds")
+    _ = r.render_frame(arch, res1.map, trig, cam_boss, sprites, hud_boss)
+    test.assert(count_boss_bar_crimson_pixels(r) > 2000, "4K Boss HP Bar draws crimson fill pixels")
+
+    r.destroy()
+  end
+end
+
+def test_procgen_door_traversal_and_freedoom_render() -> Void
+  arch_res = wad.load_bytes(dw.build_demo_iwad())
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    res1 = pg.generate_procedural_map(arch, 42, 1)
+    world = wld.from_map(res1.map, 3)
+
+    # Stand just west of Sector 0's east DR door (x=256) facing East
+    p = world.player
+    p.x = fx.fixed_from_i32(224)
+    p.y = 0
+    p.angle = 0
+    world.player = p
+
+    # Closed door blocks movement before pressing use
+    blocked = phys.try_move_circle(
+      world.map,
+      p.x, p.y, p.z,
+      phys.player_radius, phys.player_height,
+      fx.fixed_from_i32(280), 0, false
+    )
+    test.assert(!blocked.ok, "procedural DR door blocks movement while closed")
+
+    # Press use to open procedural door and let it rise
+    use_cmd = wld.empty_input_cmd()
+    use_cmd.use_pressed = true
+    world.step_tic(use_cmd)
+    idle_cmd = wld.empty_input_cmd()
+    k: I32 = 0
+    while k < 70
+      world.step_tic(idle_cmd)
+      k += 1
+    end
+    test.assert(fx.fixed_to_i32(world.map.sectors[1].ceil_h) >= 120, "procedural DR door rises open")
+
+    # Verify geometry portal through opened door into Room 1 is unobstructed
+    open_pass = phys.try_move_circle(
+      world.map,
+      fx.fixed_from_i32(280), 0, 0,
+      phys.player_radius, phys.player_height,
+      fx.fixed_from_i32(324), 0, false
+    )
+    test.assert(open_pass.ok, "opened procedural door allows movement into Room 1")
+
+    # Clear monsters blocking the doorway and walk cleanly into Room 1
+    mi: Usize = 0
+    while mi < world.actors.len
+      if world.actors[mi].solid and !world.actors[mi].is_boss
+        world.damage_actor(mi, 1000, 0)
+      end
+      mi += 1
+    end
+    walk_cmd = wld.empty_input_cmd()
+    walk_cmd.forward = 1.0.to_f32
+    walk_cmd.run = true
+    w: I32 = 0
+    while w < 25
+      world.step_tic(walk_cmd)
+      w += 1
+    end
+    cur_sec = world.map.sector_at(world.player.x, world.player.y)
+    test.assert(cur_sec >= 2, "player walked cleanly through procedural door into Room 1")
+  end
+
+  # Headless 1080p Freedoom 1 procedural render check when WAD is present
+  wad_path = ".local-wads/freedoom1.wad"
+  if fs.exists(wad_path)
+    fres = wad.load_iwad(wad_path)
+    match fres
+    when .err(msg)
+      test.fail("freedoom1.wad load failed: #{msg}")
+      return
+    when .ok(farch)
+      pg_fd = pg.generate_procedural_map(farch, 2026, 2)
+      w_fd = wld.from_map(pg_fd.map, 3)
+      trig = fx.FineTrigTables.new()
+      r = rnd.SoftwareRenderer.new(1920, 1080)
+      bidx = find_boss_actor_idx(w_fd)
+      test.assert(bidx >= 0, "Freedoom Floor 2 boss present")
+      ba = w_fd.actors[bidx.to_usize]
+      sprites = Array[rt.SpriteRenderItem].new()
+      bslump = wld.resolve_actor_sprite_lump(ba, farch)
+      if bslump >= 0
+        sprites.push(rt.make_sprite_item(ba.x, ba.y, ba.z, bslump, 192))
+      end
+      cam = rt.default_camera_view(ba.x - fx.fixed_from_i32(180), ba.y, ba.z + phys.eye_height, 0)
+      hud = rt.default_hud_view()
+      hud.boss_active = true
+      hud.boss_hp = 600
+      hud.boss_max_hp = pg_fd.boss_hp
+      hud.boss_name = pg_fd.boss_name
+      st = r.render_frame(farch, pg_fd.map, trig, cam, sprites, hud)
+      test.assert(st.segs_drawn >= 1, "Freedoom 1080p procedural boss arena draws segs")
+      test.assert(count_unique_colors_sampled(r, 24, 24) >= 8, "Freedoom 1080p procedural frame has >= 8 unique colors")
+      test.assert(count_boss_bar_crimson_pixels(r) > 500, "Freedoom 1080p Boss HP Bar draws crimson pixels")
+      r.destroy()
+    end
+  end
+end
+
+def main() -> Void
+  test_procgen_bsp_geometry_and_scaling_demo()
+  test_procgen_freedoom1_compatibility()
+  test_boss_locked_exit_combat_and_escalation()
+  test_procedural_floor_carryover()
+  test_procgen_headless_1080p_render_and_boss_hud()
+  test_procgen_door_traversal_and_freedoom_render()
+end

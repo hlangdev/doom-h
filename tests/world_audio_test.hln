@@ -1,0 +1,1002 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Unit and integration tests for redoubt physics, 35 Hz world gameplay,
+# weapons, barrels, doors/lifts/keys, binary save/load snapshots, and
+# hl_audio spatial DMX sound mixing.
+
+import "std/result" as res
+import "std/test" as test
+import "fixed" as fx
+import "wad" as wad
+import "map" as mapmod
+import "demo_wad" as dw
+import "physics" as phys
+import "world" as wld
+import "audio" as aud
+
+def load_demo_env() -> res.Result[wad.WadArchive, String]
+  wad.load_bytes(dw.build_demo_iwad())
+end
+
+def has_sound_event(events: Array[wld.SoundEvent], name: String) -> Bool
+  i: Usize = 0
+  while i < events.len
+    if events[i].sfx_name == name
+      return true
+    end
+    i += 1
+  end
+  false
+end
+
+def test_movement_sliding_and_step_height() -> Void
+  arch_res = load_demo_env()
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      world = wld.from_map(m, 3)
+
+      # Verify player spawn at (96, 0) facing East
+      test.assert_eq_i64(fx.fixed_to_i32(world.player.x).to_i64, 96, "spawn x == 96")
+      test.assert_eq_i64(fx.fixed_to_i32(world.player.y).to_i64, 0, "spawn y == 0")
+      test.assert_eq_u64(world.player.angle.to_u64, 0, "spawn angle == East")
+      test.assert(world.player.total_kills >= 3, "demo map spawns at least 3 monsters")
+
+      # Move forward continuously for 10 tics
+      cmd_fwd = wld.empty_input_cmd()
+      cmd_fwd.forward = 1.0.to_f32
+      t: I32 = 0
+      while t < 10
+        world.step_tic(cmd_fwd)
+        t += 1
+      end
+      test.assert(world.player.x > fx.fixed_from_i32(140), "player moved East cleanly")
+
+      # Slide diagonally against North wall (y = 192) without snagging
+      start_x = fx.fixed_from_i32(120)
+      near_wall_y = fx.fixed_from_i32(174)
+      sl = phys.slide_move(
+        world.map,
+        start_x,
+        near_wall_y,
+        0,
+        phys.player_radius,
+        phys.player_height,
+        fx.fixed_from_i32(12),
+        fx.fixed_from_i32(12)
+      )
+      test.assert(sl.ok, "diagonal slide along North wall succeeds")
+      test.assert(sl.new_x > start_x, "diagonal slide advances X along wall")
+      test.assert(sl.new_y <= fx.fixed_from_i32(176), "diagonal slide keeps player radius clear of North wall")
+
+      # Verify 24-unit step-up succeeds vs 25-unit step blocked (Sector 2 floor=0 -> Sector 3 at x=832)
+      s3 = world.map.sectors[3]
+      s3.floor_h = fx.fixed_from_i32(24)
+      world.map.sectors[3] = s3
+      step24 = phys.try_move_circle(
+        world.map,
+        fx.fixed_from_i32(812),
+        0,
+        0,
+        phys.player_radius,
+        phys.player_height,
+        fx.fixed_from_i32(844),
+        0,
+        false
+      )
+      test.assert(step24.ok, "24-unit step-up succeeds")
+      test.assert_eq_i64(fx.fixed_to_i32(step24.floor_z).to_i64, 24, "24-unit step floor_z == 24")
+
+      s3.floor_h = fx.fixed_from_i32(25)
+      world.map.sectors[3] = s3
+      step25 = phys.try_move_circle(
+        world.map,
+        fx.fixed_from_i32(812),
+        0,
+        0,
+        phys.player_radius,
+        phys.player_height,
+        fx.fixed_from_i32(844),
+        0,
+        false
+      )
+      test.assert(!step25.ok, "25-unit step-up is blocked")
+
+      # Verify LOS is blocked by closed door (Sector 1 ceil_h == 0)
+      los_closed = phys.check_line_of_sight(
+        world.map,
+        fx.fixed_from_i32(200),
+        0,
+        fx.fixed_from_i32(41),
+        fx.fixed_from_i32(500),
+        0,
+        fx.fixed_from_i32(41)
+      )
+      test.assert(!los_closed, "LOS blocked by closed door")
+    end
+  end
+end
+
+def test_door_use_and_key_lock() -> Void
+  arch_res = load_demo_env()
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      world = wld.from_map(m, 3)
+
+      # Place player facing L3 manual door (x = 320, special = 1)
+      p = world.player
+      p.x = fx.fixed_from_i32(280)
+      p.y = 0
+      p.angle = 0
+      world.player = p
+
+      # Closed door blocks entry before pressing use
+      blocked = phys.try_move_circle(
+        world.map,
+        p.x,
+        p.y,
+        p.z,
+        phys.player_radius,
+        phys.player_height,
+        fx.fixed_from_i32(340),
+        0,
+        false
+      )
+      test.assert(!blocked.ok, "closed door blocks movement")
+
+      # Press use to open door
+      use_cmd = wld.empty_input_cmd()
+      use_cmd.use_pressed = true
+      world.step_tic(use_cmd)
+      evs = world.drain_sound_events()
+      test.assert(has_sound_event(evs, "DSDOROPN"), "opening door emits DSDOROPN")
+
+      # Step 70 tics so door reaches full height (128 - 4 = 124)
+      idle_cmd = wld.empty_input_cmd()
+      k: I32 = 0
+      while k < 70
+        world.step_tic(idle_cmd)
+        k += 1
+      end
+      test.assert_eq_i64(fx.fixed_to_i32(world.map.sectors[1].ceil_h).to_i64, 124, "door rises to lowest adj ceil - 4 (124)")
+
+      # LOS is now clear through opened door
+      los_open = phys.check_line_of_sight(
+        world.map,
+        fx.fixed_from_i32(200),
+        0,
+        fx.fixed_from_i32(41),
+        fx.fixed_from_i32(500),
+        0,
+        fx.fixed_from_i32(41)
+      )
+      test.assert(los_open, "LOS clear through open door")
+
+      # Walk through door into courtyard (Sector 2)
+      walk_cmd = wld.empty_input_cmd()
+      walk_cmd.forward = 1.0.to_f32
+      walk_cmd.run = true
+      w: I32 = 0
+      while w < 20
+        world.step_tic(walk_cmd)
+        w += 1
+      end
+      test.assert_eq_i64(world.map.sector_at(world.player.x, world.player.y).to_i64, 2, "player walked through open door into courtyard")
+
+      # Test key-locked door: reset Sector 1 closed and set L3 special = 26 (blue key)
+      s1 = world.map.sectors[1]
+      s1.ceil_h = 0
+      world.map.sectors[1] = s1
+      world.thinkers = Array[wld.SectorThinker].new()
+      l3 = world.map.linedefs[3]
+      l3.special = 26
+      world.map.linedefs[3] = l3
+
+      p2 = world.player
+      p2.x = fx.fixed_from_i32(280)
+      p2.y = 0
+      p2.vx = 0
+      p2.vy = 0
+      p2.angle = 0
+      p2.has_blue_key = false
+      world.player = p2
+
+      # Without blue key: denied with status message
+      world.step_tic(use_cmd)
+      test.assert_eq_str(world.player.status_message, "You need a blue key", "missing blue key shows message")
+      test.assert_eq_i64(fx.fixed_to_i32(world.map.sectors[1].ceil_h).to_i64, 0, "locked door stays closed without key")
+
+      # Move to blue keycard at (704, 160) to pick it up
+      p3 = world.player
+      p3.x = fx.fixed_from_i32(704)
+      p3.y = fx.fixed_from_i32(160)
+      world.player = p3
+      _ = world.drain_sound_events()
+      world.step_tic(idle_cmd)
+      test.assert(world.player.has_blue_key, "picking up blue keycard sets has_blue_key")
+      test.assert(world.player.pickup_tint > 0, "keycard pickup triggers pickup_tint")
+      test.assert(has_sound_event(world.drain_sound_events(), "DSITEMUP"), "keycard pickup emits DSITEMUP")
+      test.assert(world.current_palette_idx() >= 9 and world.current_palette_idx() <= 12, "pickup palette index in 9..12")
+
+      # Return to locked door and open it now that player has the blue key
+      p4 = world.player
+      p4.x = fx.fixed_from_i32(280)
+      p4.y = 0
+      p4.angle = 0
+      world.player = p4
+      world.step_tic(use_cmd)
+      k = 0
+      while k < 20
+        world.step_tic(idle_cmd)
+        k += 1
+      end
+      test.assert(world.map.sectors[1].ceil_h > fx.fixed_from_i32(32), "blue key opens locked door")
+    end
+  end
+end
+
+def test_lift_lower_wait_raise() -> Void
+  arch_res = load_demo_env()
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      world = wld.from_map(m, 3)
+
+      # Sector 4 lift starts at floor_h = 64; L16 at x=960 has special=62, tag=1
+      test.assert_eq_i64(fx.fixed_to_i32(world.map.sectors[4].floor_h).to_i64, 64, "lift starts at 64")
+      p = world.player
+      p.x = fx.fixed_from_i32(920)
+      p.y = 0
+      p.z = fx.fixed_from_i32(16)
+      p.angle = 0
+      world.player = p
+
+      use_cmd = wld.empty_input_cmd()
+      use_cmd.use_pressed = true
+      world.step_tic(use_cmd)
+
+      # Step 15 tics -> lift lowers to adjacent floor (16)
+      idle = wld.empty_input_cmd()
+      t: I32 = 0
+      while t < 15
+        world.step_tic(idle)
+        t += 1
+      end
+      test.assert_eq_i64(fx.fixed_to_i32(world.map.sectors[4].floor_h).to_i64, 16, "lift lowered to adjacent floor 16")
+
+      # Step 125 more tics -> lift waits 105 tics then raises back to 64
+      t = 0
+      while t < 125
+        world.step_tic(idle)
+        t += 1
+      end
+      test.assert_eq_i64(fx.fixed_to_i32(world.map.sectors[4].floor_h).to_i64, 64, "lift raised back to 64")
+    end
+  end
+end
+
+def test_combat_barrel_and_exit() -> Void
+  arch_res = load_demo_env()
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      world = wld.from_map(m, 3)
+
+      # Find courtyard zombieman (3004 at 544, 96) and barrel (2035 at 544, -64) and imp (3001 at 640, -96)
+      zombie_idx: I32 = -1
+      barrel_idx: I32 = -1
+      imp_idx: I32 = -1
+      i: Usize = 0
+      while i < world.actors.len
+        a = world.actors[i]
+        if a.kind == wld.ActorKind.zombieman and zombie_idx < 0
+          zombie_idx = i.to_i32
+        elsif a.kind == wld.ActorKind.barrel and barrel_idx < 0
+          barrel_idx = i.to_i32
+        elsif a.kind == wld.ActorKind.imp and imp_idx < 0
+          imp_idx = i.to_i32
+        end
+        i += 1
+      end
+      test.assert(zombie_idx >= 0 and barrel_idx >= 0 and imp_idx >= 0, "found zombie, barrel, and imp in courtyard")
+
+      # Position player facing the zombieman at close range with pistol
+      z = world.actors[zombie_idx.to_usize]
+      p = world.player
+      p.x = z.x - fx.fixed_from_i32(72)
+      p.y = z.y
+      p.z = 0
+      p.angle = 0
+      world.player = p
+
+      start_ammo = world.player.ammo_bullets
+      start_hp = z.health
+      _ = world.drain_sound_events()
+
+      fire_cmd = wld.empty_input_cmd()
+      fire_cmd.fire = true
+      idle_cmd = wld.empty_input_cmd()
+
+      # Fire until zombieman is killed
+      saw_pistol = false
+      saw_death = false
+      shots: I32 = 0
+      while shots < 8 and world.actors[zombie_idx.to_usize].state != wld.ActorState.dead and world.actors[zombie_idx.to_usize].state != wld.ActorState.gibbed
+        world.step_tic(fire_cmd)
+        if shots == 0
+          test.assert_eq_str(world.current_weapon_sprite_name(), "PISGB0", "firing pistol shows PISGB0")
+          test.assert_eq_str(world.current_flash_sprite_name(), "PISFA0", "firing pistol flash is PISFA0")
+        end
+        evs = world.drain_sound_events()
+        if has_sound_event(evs, "DSPISTOL") saw_pistol = true end
+        if has_sound_event(evs, "DSPODTH1") saw_death = true end
+        # Wait cooldown
+        cd: I32 = 0
+        while cd < 13
+          world.step_tic(idle_cmd)
+          cd += 1
+        end
+        shots += 1
+      end
+
+      test.assert(saw_pistol, "pistol emitted DSPISTOL")
+      test.assert(saw_death, "killing zombieman emitted DSPODTH1")
+      test.assert(world.player.ammo_bullets < start_ammo, "firing pistol consumed bullets")
+      test.assert(world.actors[zombie_idx.to_usize].health < start_hp, "zombieman took damage")
+      test.assert(world.actors[zombie_idx.to_usize].state == wld.ActorState.dead or world.actors[zombie_idx.to_usize].state == wld.ActorState.gibbed, "zombieman killed")
+      test.assert_eq_i64(world.player.kills.to_i64, 1, "player.kills incremented to 1")
+
+      # Check actor sprite lookup fallback works cleanly on demo WAD
+      spr_idx = wld.resolve_actor_sprite_lump(world.actors[zombie_idx.to_usize], arch)
+      test.assert(spr_idx >= 0, "dead actor resolves to valid sprite lump in demo WAD")
+
+      # Shoot barrel next to courtyard imp with shotgun and verify explosion + splash damage
+      b = world.actors[barrel_idx.to_usize]
+      imp_before = world.actors[imp_idx.to_usize]
+      # Place imp within 80 units of barrel so splash damage is guaranteed
+      imp_before.x = b.x + fx.fixed_from_i32(64)
+      imp_before.y = b.y
+      world.actors[imp_idx.to_usize] = imp_before
+      imp_hp0 = imp_before.health
+
+      p2 = world.player
+      p2.x = b.x - fx.fixed_from_i32(96)
+      p2.y = b.y
+      p2.angle = 0
+      p2.owned_weapons[3] = true
+      p2.ammo_shells = 10
+      p2.active_weapon = wld.WeaponKind.shotgun
+      p2.weapon_cooldown = 0
+      world.player = p2
+      test.assert_eq_i64(world.current_ammo().to_i64, 10, "current_ammo returns shells for shotgun")
+
+      _ = world.drain_sound_events()
+      world.step_tic(fire_cmd)
+      evs2 = world.drain_sound_events()
+      test.assert(has_sound_event(evs2, "DSSHOTGN"), "shotgun emitted DSSHOTGN")
+      test.assert(world.actors[barrel_idx.to_usize].state == wld.ActorState.dead, "shotgun blast exploded barrel")
+      test.assert(has_sound_event(evs2, "DSBAREXP"), "exploding barrel emitted DSBAREXP")
+      test.assert(world.actors[imp_idx.to_usize].health < imp_hp0, "barrel explosion dealt splash damage to nearby imp")
+
+      # Test exit switch (L26 at x=1280, special=11)
+      p3 = world.player
+      p3.x = fx.fixed_from_i32(1240)
+      p3.y = 0
+      p3.z = fx.fixed_from_i32(64)
+      p3.angle = 0
+      world.player = p3
+      _ = world.drain_sound_events()
+
+      use_cmd = wld.empty_input_cmd()
+      use_cmd.use_pressed = true
+      world.step_tic(use_cmd)
+      test.assert(world.player.exited_level, "using exit switch sets player.exited_level")
+      test.assert(has_sound_event(world.drain_sound_events(), "DSSWTCHN"), "exit switch emits DSSWTCHN")
+    end
+  end
+end
+
+def test_snapshot_save_load_roundtrip() -> Void
+  arch_res = load_demo_env()
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      world = wld.from_map(m, 3)
+
+      # Mutate player, door ceiling, keys, ammo, and first actor
+      p = world.player
+      p.x = fx.fixed_from_i32(260)
+      p.y = fx.fixed_from_i32(-32)
+      p.health = 73
+      p.armor = 45
+      p.armor_type = 1
+      p.ammo_bullets = 37
+      p.has_blue_key = true
+      p.kills = 2
+      world.player = p
+
+      s1 = world.map.sectors[1]
+      s1.ceil_h = fx.fixed_from_i32(88)
+      world.map.sectors[1] = s1
+
+      a0 = world.actors[0]
+      a0.health = 11
+      a0.x = fx.fixed_from_i32(512)
+      world.actors[0] = a0
+
+      snap = world.save_snapshot_bytes()
+      test.assert(snap.len > 128, "snapshot serialized non-empty binary payload")
+
+      # Clobber state completely
+      p_bad = world.player
+      p_bad.x = fx.fixed_from_i32(96)
+      p_bad.y = fx.fixed_from_i32(96)
+      p_bad.health = 10
+      p_bad.ammo_bullets = 0
+      p_bad.has_blue_key = false
+      p_bad.kills = 0
+      world.player = p_bad
+
+      s1_bad = world.map.sectors[1]
+      s1_bad.ceil_h = 0
+      world.map.sectors[1] = s1_bad
+
+      a0_bad = world.actors[0]
+      a0_bad.health = 999
+      a0_bad.x = fx.fixed_from_i32(10)
+      world.actors[0] = a0_bad
+
+      # Load snapshot back and verify exact restoration
+      lres = world.load_snapshot_bytes(snap.as_slice)
+      test.assert(res.is_ok(lres), "load_snapshot_bytes succeeds")
+      test.assert_eq_i64(fx.fixed_to_i32(world.player.x).to_i64, 260, "restored player x")
+      test.assert_eq_i64(fx.fixed_to_i32(world.player.y).to_i64, -32, "restored player y")
+      test.assert_eq_i64(world.player.health.to_i64, 73, "restored player health")
+      test.assert_eq_i64(world.player.armor.to_i64, 45, "restored player armor")
+      test.assert_eq_i64(world.player.ammo_bullets.to_i64, 37, "restored ammo_bullets")
+      test.assert(world.player.has_blue_key, "restored has_blue_key")
+      test.assert_eq_i64(world.player.kills.to_i64, 2, "restored kills")
+      test.assert_eq_i64(fx.fixed_to_i32(world.map.sectors[1].ceil_h).to_i64, 88, "restored sector 1 ceil_h")
+      test.assert_eq_i64(world.actors[0].health.to_i64, 11, "restored actor 0 health")
+      test.assert_eq_i64(fx.fixed_to_i32(world.actors[0].x).to_i64, 512, "restored actor 0 x")
+
+      # Verify corrupt/truncated snapshot fails cleanly
+      bad_bytes = Array[U8].new()
+      bad_bytes.push(1); bad_bytes.push(2); bad_bytes.push(3)
+      bad_res = world.load_snapshot_bytes(bad_bytes.as_slice)
+      test.assert(res.is_err(bad_res), "corrupt snapshot rejected with Err")
+    end
+  end
+end
+
+def test_audio_engine_dmx_spatial_and_pump() -> Void
+  arch_res = load_demo_env()
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      world = wld.from_map(m, 3)
+      eng = aud.open(arch, false)
+      test.assert(eng.is_open(), "AudioEngine opens cleanly with null sink")
+
+      # Play player-origin DSPISTOL and spatial DSDOROPN
+      ok1 = eng.play_sfx("DSPISTOL", 0, 0, 0, 0, 0, true)
+      ok2 = eng.play_sfx("DSDOROPN", 0, 0, 0, fx.fixed_from_i32(160), fx.fixed_from_i32(-64), false)
+      test.assert(ok1, "DSPISTOL decoded and started")
+      test.assert(ok2, "DSDOROPN decoded and started spatially")
+      test.assert_eq_u64(eng.cached_sound_count().to_u64, 2, "2 DMX sounds cached")
+      test.assert(eng.active_voices() >= 2, "2 active voices playing")
+
+      # Pump 1024 stereo frames and confirm non-zero mixed samples
+      mixed = eng.pump(1024)
+      test.assert_eq_i64(mixed.to_i64, 1024, "pumped 1024 stereo frames")
+      test.assert(eng.last_mix_nonzero > 100, "mixed stereo audio contains substantial non-zero samples")
+      test.assert_eq_u64(eng.total_frames_pumped, 1024, "total_frames_pumped tracked")
+
+      # Drain and play world sound events
+      world.emit_sound("DSITEMUP", world.player.x, world.player.y, true)
+      world.emit_sound("DSSHOTGN", world.player.x + fx.fixed_from_i32(100), world.player.y, false)
+      played = eng.play_world_events(world)
+      test.assert_eq_i64(played.to_i64, 2, "play_world_events triggered both world events")
+      test.assert_eq_u64(world.drain_sound_events().len.to_u64, 0, "world sound events drained")
+
+      # Enforce 16-voice polyphony cap
+      v: I32 = 0
+      while v < 24
+        _ = eng.play_sfx("DSPISTOL", 0, 0, 0, 0, 0, true)
+        v += 1
+      end
+      test.assert(eng.active_voices() <= 16, "voice count capped at 16")
+
+      # Volume (including negative & NaN) & double close lifecycle
+      eng.set_volume(0.5.to_f32)
+      eng.set_volume(-1.0.to_f32)
+      test.assert(eng.volume == 0.0.to_f32, "negative volume clamps to 0.0")
+      nan_vol: F32 = (0.0 / 0.0).to_f32
+      eng.set_volume(nan_vol)
+      test.assert(eng.volume == 0.0.to_f32, "NaN volume sanitized to 0.0")
+      test.assert(!eng.play_sfx("NO_SUCH_LUMP", 0, 0, 0, 0, 0, true), "missing DMX lump returns false")
+      _ = eng.pump(256)
+      eng.close()
+      eng.close()
+      test.assert(!eng.is_open(), "AudioEngine double close is safe")
+      test.assert_eq_i64(eng.pump(256).to_i64, 0, "pump after close is safe no-op")
+    end
+  end
+end
+
+def test_projectiles_infighting_and_chain_barrels() -> Void
+  arch_res = load_demo_env()
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      world = wld.from_map(m, 3)
+
+      # Monster infighting: imp damaged by zombieman retargets zombieman
+      zombie_idx: I32 = -1
+      imp_idx: I32 = -1
+      barrel_idx: I32 = -1
+      i: Usize = 0
+      while i < world.actors.len
+        a = world.actors[i]
+        if a.kind == wld.ActorKind.zombieman and zombie_idx < 0
+          zombie_idx = i.to_i32
+        elsif a.kind == wld.ActorKind.imp and imp_idx < 0
+          imp_idx = i.to_i32
+        elsif a.kind == wld.ActorKind.barrel and barrel_idx < 0
+          barrel_idx = i.to_i32
+        end
+        i += 1
+      end
+      test.assert(zombie_idx >= 0 and imp_idx >= 0 and barrel_idx >= 0, "actors present for infighting and barrel chain")
+
+      z_id = world.actors[zombie_idx.to_usize].id
+      world.damage_actor(imp_idx.to_usize, 10, z_id)
+      test.assert_eq_i64(world.actors[imp_idx.to_usize].target_id.to_i64, z_id.to_i64, "damaged imp retargets attacking monster for infighting")
+
+      # Chain-reacting barrels: spawn a second barrel 64 units away from the first
+      b1 = world.actors[barrel_idx.to_usize]
+      b2 = b1
+      b2.id = world.next_actor_id
+      world.next_actor_id += 1
+      b2.x = b1.x + fx.fixed_from_i32(64)
+      b2.y = b1.y
+      b2_idx = world.actors.len
+      world.actors.push(b2)
+
+      # Detonate barrel 1 -> barrel 2 chain-reacts and explodes too
+      world.damage_actor(barrel_idx.to_usize, 30, 0)
+      test.assert(world.actors[barrel_idx.to_usize].state == wld.ActorState.dead, "barrel 1 exploded")
+      test.assert(world.actors[b2_idx].state == wld.ActorState.dead, "barrel 2 chain-reacted from splash damage")
+
+      # Fire rocket launcher down start room toward east wall -> spawns projectile and explodes on impact
+      p = world.player
+      p.x = fx.fixed_from_i32(96)
+      p.y = 0
+      p.z = 0
+      p.angle = 0
+      p.owned_weapons[5] = true
+      p.ammo_rockets = 4
+      p.active_weapon = wld.WeaponKind.rocket
+      p.weapon_cooldown = 0
+      world.player = p
+
+      fire_cmd = wld.empty_input_cmd()
+      fire_cmd.fire = true
+      world.step_tic(fire_cmd)
+      test.assert_eq_i64(world.player.ammo_rockets.to_i64, 3, "rocket launcher consumed 1 rocket")
+      test.assert(world.projectiles.len >= 1, "rocket projectile spawned")
+
+      idle = wld.empty_input_cmd()
+      exploded_rocket = false
+      t: I32 = 0
+      while t < 30
+        world.step_tic(idle)
+        if !world.projectiles[0].active
+          exploded_rocket = true
+          break
+        end
+        t += 1
+      end
+      test.assert(exploded_rocket, "rocket impacted wall and exploded")
+    end
+  end
+end
+
+def test_death_animation_collapses_to_corpse_and_barrels_vanish() -> Void
+  arch_res = load_demo_env()
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      world = wld.from_map(m, 3)
+
+      zombie_idx: I32 = -1
+      imp_idx: I32 = -1
+      barrel_idx: I32 = -1
+      i: Usize = 0
+      while i < world.actors.len
+        a = world.actors[i]
+        if a.kind == wld.ActorKind.zombieman and zombie_idx < 0
+          zombie_idx = i.to_i32
+        elsif a.kind == wld.ActorKind.imp and imp_idx < 0
+          imp_idx = i.to_i32
+        elsif a.kind == wld.ActorKind.barrel and barrel_idx < 0
+          barrel_idx = i.to_i32
+        end
+        i += 1
+      end
+      test.assert(zombie_idx >= 0 and imp_idx >= 0 and barrel_idx >= 0, "found zombie, imp, and barrel")
+
+      # Kill zombie, imp, and barrel -> starts at frame 0 of species death sequence
+      world.damage_actor(zombie_idx.to_usize, 25, 0)
+      world.damage_actor(imp_idx.to_usize, 65, 0)
+      world.damage_actor(barrel_idx.to_usize, 30, 0)
+      test.assert_eq_str(wld.actor_sprite_name(world.actors[zombie_idx.to_usize]), "POSSH0", "zombie starts death at POSSH0")
+      test.assert_eq_str(wld.actor_sprite_name(world.actors[imp_idx.to_usize]), "TROOI0", "imp starts death at TROOI0")
+      test.assert_eq_str(wld.actor_sprite_name(world.actors[barrel_idx.to_usize]), "BEXPA0", "barrel starts explosion at BEXPA0")
+
+      # Step 40 tics so all collapse/explosion animations finish
+      idle = wld.empty_input_cmd()
+      t: I32 = 0
+      while t < 40
+        world.step_tic(idle)
+        t += 1
+      end
+
+      test.assert_eq_str(wld.actor_sprite_name(world.actors[zombie_idx.to_usize]), "POSSL0", "zombie settles on flat corpse POSSL0")
+      test.assert_eq_str(wld.actor_sprite_name(world.actors[imp_idx.to_usize]), "TROOM0", "imp settles on flat corpse TROOM0")
+      test.assert(world.actors[barrel_idx.to_usize].state == wld.ActorState.removed, "exploded barrel vanishes after BEXPE0")
+    end
+  end
+end
+
+def test_enemy_muzzle_flash_bullet_puffs_and_blood_splats() -> Void
+  arch_res = load_demo_env()
+  match arch_res
+  when .err(msg)
+    test.fail("demo IWAD load failed: #{msg}")
+    return
+  when .ok(arch)
+    # Verify procedural PUFF and BLUD sprites exist and decode cleanly in demo WAD
+    puff_names = ["PUFFA0", "PUFFB0", "PUFFC0", "PUFFD0"]
+    pi: Usize = 0
+    while pi < puff_names.len
+      lidx = arch.find_sprite_lump(puff_names[pi])
+      test.assert(lidx >= 0, "demo WAD contains #{puff_names[pi]}")
+      pres = arch.decode_patch(lidx)
+      test.assert(res.is_ok(pres), "#{puff_names[pi]} decodes cleanly")
+      pi += 1
+    end
+    blud_names = ["BLUDA0", "BLUDB0", "BLUDC0"]
+    bi: Usize = 0
+    while bi < blud_names.len
+      lidx = arch.find_sprite_lump(blud_names[bi])
+      test.assert(lidx >= 0, "demo WAD contains #{blud_names[bi]}")
+      bres = arch.decode_patch(lidx)
+      test.assert(res.is_ok(bres), "#{blud_names[bi]} decodes cleanly")
+      bi += 1
+    end
+
+    mres = mapmod.load_map(arch, "E1M1")
+    match mres
+    when .err(emsg)
+      test.fail("E1M1 load failed: #{emsg}")
+      return
+    when .ok(m)
+      world = wld.from_map(m, 3)
+
+      zombie_idx: I32 = -1
+      imp_idx: I32 = -1
+      i: Usize = 0
+      while i < world.actors.len
+        a = world.actors[i]
+        if a.kind == wld.ActorKind.zombieman and zombie_idx < 0
+          zombie_idx = i.to_i32
+        elsif a.kind == wld.ActorKind.imp and imp_idx < 0
+          imp_idx = i.to_i32
+        end
+        i += 1
+      end
+      test.assert(zombie_idx >= 0 and imp_idx >= 0, "found zombieman and imp")
+
+      # Position player in courtyard with clear LOS to zombieman so it fires
+      z0 = world.actors[zombie_idx.to_usize]
+      z0.state = wld.ActorState.attack
+      z0.state_tics = 1
+      z0.anim_frame = 0
+      z0.fire_flash_tics = 0
+      z0.target_id = 0
+      world.actors[zombie_idx.to_usize] = z0
+
+      test.assert(!wld.actor_is_fullbright(z0), "aiming zombieman is not fullbright before shot")
+      test.assert_eq_str(wld.actor_sprite_name(z0), "POSSE0", "aiming zombieman uses POSSE0")
+
+      p = world.player
+      p.x = z0.x - fx.fixed_from_i32(128)
+      p.y = z0.y
+      p.z = 0
+      p.angle = 0
+      world.player = p
+
+      idle = wld.empty_input_cmd()
+      world.step_tic(idle)
+
+      z_fire = world.actors[zombie_idx.to_usize]
+      test.assert(z_fire.state == wld.ActorState.attack, "zombieman stays in attack state during muzzle flash")
+      test.assert(z_fire.fire_flash_tics > 0, "zombieman firing sets fire_flash_tics > 0")
+      test.assert(wld.actor_is_fullbright(z_fire), "firing zombieman is fullbright")
+      test.assert_eq_str(wld.actor_sprite_name(z_fire), "POSSF0", "firing zombieman uses POSSF0")
+
+      # Verify fullbright and sprite frame names across monster species
+      spos = z_fire
+      spos.kind = wld.ActorKind.shotgunner
+      spos.sprite_prefix = "SPOS"
+      test.assert_eq_str(wld.actor_sprite_name(spos), "SPOSF0", "firing shotgunner uses SPOSF0")
+      test.assert(wld.actor_is_fullbright(spos), "firing shotgunner is fullbright")
+
+      imp_fire = world.actors[imp_idx.to_usize]
+      imp_fire.state = wld.ActorState.attack
+      imp_fire.fire_flash_tics = 6
+      test.assert_eq_str(wld.actor_sprite_name(imp_fire), "TROOG0", "firing imp uses TROOG0")
+
+      baron_fire = imp_fire
+      baron_fire.kind = wld.ActorKind.baron
+      baron_fire.sprite_prefix = "BOSS"
+      test.assert_eq_str(wld.actor_sprite_name(baron_fire), "BOSSG0", "firing baron uses BOSSG0")
+
+      caco_fire = imp_fire
+      caco_fire.kind = wld.ActorKind.cacodemon
+      caco_fire.sprite_prefix = "HEAD"
+      test.assert_eq_str(wld.actor_sprite_name(caco_fire), "HEADF0", "firing cacodemon uses HEADF0")
+
+      # Verify rotation-1 firing frame resolution against Freedoom1 when present locally
+      fd_res = wad.load_iwad(".local-wads/freedoom1.wad")
+      match fd_res
+      when .ok(fd_arch)
+        zl = wld.resolve_actor_sprite_lump(z_fire, fd_arch)
+        sl = wld.resolve_actor_sprite_lump(spos, fd_arch)
+        il = wld.resolve_actor_sprite_lump(imp_fire, fd_arch)
+        bl = wld.resolve_actor_sprite_lump(baron_fire, fd_arch)
+        cl = wld.resolve_actor_sprite_lump(caco_fire, fd_arch)
+        test.assert(zl >= 0, "POSSF resolves in freedoom1.wad")
+        test.assert(sl >= 0, "SPOSF resolves in freedoom1.wad")
+        test.assert(il >= 0, "TROOG resolves in freedoom1.wad")
+        test.assert(bl >= 0, "BOSSG resolves in freedoom1.wad")
+        test.assert(cl >= 0, "HEADF resolves in freedoom1.wad")
+        test.assert_eq_str(fd_arch.lumps[zl.to_usize].name, "POSSF1", "zombieman firing resolves to POSSF1")
+        test.assert_eq_str(fd_arch.lumps[sl.to_usize].name, "SPOSF1", "shotgunner firing resolves to SPOSF1")
+        test.assert_eq_str(fd_arch.lumps[il.to_usize].name, "TROOG1", "imp firing resolves to TROOG1")
+        test.assert_eq_str(fd_arch.lumps[bl.to_usize].name, "BOSSG1", "baron firing resolves to BOSSG1")
+        test.assert_eq_str(fd_arch.lumps[cl.to_usize].name, "HEADF1", "cacodemon firing resolves to HEADF1")
+      when .err(_)
+      end
+
+      # Step through flash decay (6 tics -> recovery POSSE0, then 6 more -> chase)
+      ft: I32 = 0
+      while ft < 6
+        world.step_tic(idle)
+        ft += 1
+      end
+      z_rec = world.actors[zombie_idx.to_usize]
+      test.assert_eq_i64(z_rec.fire_flash_tics.to_i64, 0, "fire_flash_tics decays to 0 after 6 tics")
+      test.assert(!wld.actor_is_fullbright(z_rec), "zombieman no longer fullbright during recovery")
+      test.assert(z_rec.state == wld.ActorState.attack, "zombieman remains in attack state during recovery")
+      test.assert_eq_str(wld.actor_sprite_name(z_rec), "POSSE0", "zombieman shows recovery frame POSSE0")
+
+      ft = 0
+      while ft < 6
+        world.step_tic(idle)
+        ft += 1
+      end
+      test.assert(world.actors[zombie_idx.to_usize].state == wld.ActorState.chase, "zombieman returns to chase after recovery")
+
+      # Test 1: Player shooting West wall (x = 0) spawns PUFFA0 -> PUFFB0 -> PUFFC0 -> PUFFD0 -> inactive
+      world.effects = Array[wld.EffectSprite].new()
+      p_wall = world.player
+      p_wall.x = fx.fixed_from_i32(96)
+      p_wall.y = 0
+      p_wall.z = 0
+      p_wall.angle = 0x80000000 # West toward x = 0 wall
+      p_wall.active_weapon = wld.WeaponKind.pistol
+      p_wall.weapon_cooldown = 0
+      p_wall.ammo_bullets = 20
+      world.player = p_wall
+
+      fire_cmd = wld.empty_input_cmd()
+      fire_cmd.fire = true
+      world.step_tic(fire_cmd)
+
+      test.assert(world.effects.len >= 1, "shooting wall spawned a bullet puff")
+      eff_p = world.effects[0]
+      test.assert(eff_p.active and !eff_p.is_blood, "wall impact effect is active bullet puff")
+      test.assert_eq_str(wld.effect_sprite_name(eff_p), "PUFFA0", "bullet puff starts at PUFFA0")
+      test.assert(eff_p.x >= fx.fixed_from_i32(2) and eff_p.x <= fx.fixed_from_i32(8), "wall puff pulled ~4 units in front of x=0 wall")
+      puff_z0 = eff_p.z
+
+      k: I32 = 0
+      while k < 4
+        world.step_tic(idle)
+        k += 1
+      end
+      test.assert_eq_str(wld.effect_sprite_name(world.effects[0]), "PUFFB0", "bullet puff advances to PUFFB0")
+      test.assert(world.effects[0].z > puff_z0, "bullet puff rises gently")
+
+      k = 0
+      while k < 4
+        world.step_tic(idle)
+        k += 1
+      end
+      test.assert_eq_str(wld.effect_sprite_name(world.effects[0]), "PUFFC0", "bullet puff advances to PUFFC0")
+
+      k = 0
+      while k < 4
+        world.step_tic(idle)
+        k += 1
+      end
+      test.assert_eq_str(wld.effect_sprite_name(world.effects[0]), "PUFFD0", "bullet puff advances to PUFFD0")
+
+      k = 0
+      while k < 4
+        world.step_tic(idle)
+        k += 1
+      end
+      test.assert(!world.effects[0].active, "bullet puff expires cleanly after PUFFD0")
+
+      # Test 2: Player shooting courtyard imp spawns BLUDA0 -> BLUDB0 -> BLUDC0 -> inactive
+      world.effects = Array[wld.EffectSprite].new()
+      imp_t = world.actors[imp_idx.to_usize]
+      imp_t.state = wld.ActorState.idle
+      imp_t.health = 60
+      imp_t.shootable = true
+      world.actors[imp_idx.to_usize] = imp_t
+
+      p_mon = world.player
+      p_mon.x = imp_t.x - fx.fixed_from_i32(72)
+      p_mon.y = imp_t.y
+      p_mon.z = imp_t.z
+      p_mon.angle = 0 # East directly into imp
+      p_mon.active_weapon = wld.WeaponKind.pistol
+      p_mon.weapon_cooldown = 0
+      world.player = p_mon
+
+      world.step_tic(fire_cmd)
+      test.assert(world.effects.len >= 1, "shooting monster spawned a blood splat")
+      eff_b = world.effects[0]
+      test.assert(eff_b.active and eff_b.is_blood, "monster impact effect is active blood splat")
+      test.assert_eq_str(wld.effect_sprite_name(eff_b), "BLUDA0", "blood splat starts at BLUDA0")
+      blood_z0 = eff_b.z
+
+      k = 0
+      while k < 4
+        world.step_tic(idle)
+        k += 1
+      end
+      test.assert_eq_str(wld.effect_sprite_name(world.effects[0]), "BLUDB0", "blood splat advances to BLUDB0")
+      test.assert(world.effects[0].z < blood_z0, "blood splat falls gently")
+
+      k = 0
+      while k < 4
+        world.step_tic(idle)
+        k += 1
+      end
+      test.assert_eq_str(wld.effect_sprite_name(world.effects[0]), "BLUDC0", "blood splat advances to BLUDC0")
+
+      k = 0
+      while k < 4
+        world.step_tic(idle)
+        k += 1
+      end
+      test.assert(!world.effects[0].active, "blood splat expires cleanly after BLUDC0")
+
+      # Test 3: Enemy gunshot infighting blood splat + wall-miss bullet puff + barrel/lost_soul fullbright
+      world.effects = Array[wld.EffectSprite].new()
+      imp_inf = world.actors[imp_idx.to_usize]
+      imp_inf.x = fx.fixed_from_i32(560)
+      imp_inf.y = fx.fixed_from_i32(96)
+      imp_inf.z = 0
+      imp_inf.health = 60
+      imp_inf.state = wld.ActorState.idle
+      imp_inf.shootable = true
+      world.actors[imp_idx.to_usize] = imp_inf
+
+      z_inf = world.actors[zombie_idx.to_usize]
+      z_inf.x = fx.fixed_from_i32(512)
+      z_inf.y = fx.fixed_from_i32(96)
+      z_inf.z = 0
+      z_inf.state = wld.ActorState.attack
+      z_inf.state_tics = 1
+      z_inf.anim_frame = 0
+      z_inf.fire_flash_tics = 0
+      z_inf.target_id = imp_inf.id
+      world.actors[zombie_idx.to_usize] = z_inf
+
+      world.step_tic(idle)
+      test.assert(world.effects.len >= 1 and world.effects[0].active and world.effects[0].is_blood, "enemy infighting gunshot spawns BLUDA0 blood splat")
+      test.assert_eq_str(wld.effect_sprite_name(world.effects[0]), "BLUDA0", "enemy infighting blood starts at BLUDA0")
+
+      # Enemy missed gunshot hitting West wall spawns wall PUFFA0
+      world.effects = Array[wld.EffectSprite].new()
+      ew_hit = world.cast_hitscan_attack(fx.fixed_from_i32(96), 0, fx.fixed_from_i32(32), 0x80000000, 0, fx.fixed_from_i32(1536), z_inf.id)
+      test.assert(ew_hit.hit and ew_hit.hit_actor < 0, "enemy missed gunshot hits West wall")
+      test.assert(world.effects.len >= 1 and world.effects[0].active and !world.effects[0].is_blood, "enemy wall impact spawns PUFFA0")
+      test.assert_eq_str(wld.effect_sprite_name(world.effects[0]), "PUFFA0", "enemy wall puff starts at PUFFA0")
+
+      # Exploding barrel and lost soul are fullbright
+      barrel_fb = z_inf
+      barrel_fb.kind = wld.ActorKind.barrel
+      barrel_fb.state = wld.ActorState.dead
+      barrel_fb.fire_flash_tics = 0
+      test.assert(wld.actor_is_fullbright(barrel_fb), "exploding barrel is fullbright")
+      soul_fb = z_inf
+      soul_fb.kind = wld.ActorKind.lost_soul
+      soul_fb.state = wld.ActorState.chase
+      soul_fb.fire_flash_tics = 0
+      test.assert(wld.actor_is_fullbright(soul_fb), "lost soul is fullbright")
+    end
+  end
+end
